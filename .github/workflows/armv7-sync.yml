@@ -172,7 +172,7 @@ jobs:
         run: |
           set -euo pipefail
           release="$TAG-armv7"
-          archive="$RUNNER_TEMP/armv7-work/opencode-server-armv7.tar.gz"
+          archive="$RUNNER_TEMP/armv7-work/opencode-$TAG-linux-armv7.tar.gz"
           git push origin "refs/tags/$TAG:refs/tags/$TAG"
           gh release delete "$release" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$release" "$archive" "$archive.sha256" \
