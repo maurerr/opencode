@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run only the OpenCode server. Usage: OPENCODE_PASSWORD=secret ./opencode-serve [--hostname 0.0.0.0] [--port 4096]
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$here/node/run" --use-system-ca --disable-warning=ExperimentalWarning "$here/app/opencode.mjs" serve "$@"

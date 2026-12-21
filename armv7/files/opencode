@@ -1,0 +1,4 @@
+#!/bin/sh
+# The OpenCode CLI and server (TypeScript) on the bundled Node. opencode-native starts it through OPENCODE_TS_BIN.
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$here/node/run" --use-system-ca --disable-warning=ExperimentalWarning "$here/app/opencode.mjs" "$@"
