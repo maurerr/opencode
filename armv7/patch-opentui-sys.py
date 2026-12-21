@@ -1,7 +1,7 @@
 """Teaches a copy of the opentui-sys crate's build script the armv7-unknown-linux-musleabihf target.
 
 opentui-sys only accepts the targets OpenTUI publishes native libraries for. The armv7 library comes from the
-mariusd84/opentui fork; its static archive does not carry libc++ (OpenTUI bundles it only into 64-bit archives), so
+maurerr/opentui fork; its static archive does not carry libc++ (OpenTUI bundles it only into 64-bit archives), so
 the program links Zig's libc++ and libc++abi.
 
 Usage: patch-opentui-sys.py <path to opentui-sys/build.rs>

@@ -1,7 +1,7 @@
 OpenCode @VERSION@ for armv7
 =============================
 
-Built from the upstream v@VERSION@ release tag by the mariusd84/opencode fork. Not an official release.
+Built from the upstream v@VERSION@ release tag by the maurerr/opencode fork. Not an official release.
 
 The terminal UI is the Rust client (opencode-native). The server is OpenCode's TypeScript server, bundled for Node
 and run by the Node @NODE@ in node/. The browser web UI is not included.
