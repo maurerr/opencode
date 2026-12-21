@@ -196,16 +196,22 @@ stage_assemble() {
 
 stage_smoke() {
   log "Smoke test under $QEMU -cpu cortex-a9"
-  local node=("$QEMU" -cpu cortex-a9 "$OUT/node/glibc/lib/ld-linux-armhf.so.3" --library-path "$OUT/node/glibc/lib"
-    "$OUT/node/bin/node" --use-system-ca --disable-warning=ExperimentalWarning "$OUT/app/opencode.mjs")
+  # Let QEMU load Node's PT_INTERP from the bundled sysroot. Invoking ld-linux
+  # as QEMU's main guest executable can trigger user-mode loader mapping faults.
+  local qemu=("$QEMU" -cpu cortex-a9)
+  local node=("${qemu[@]}" -L "$OUT/node/glibc" "$OUT/node/bin/node"
+    --use-system-ca --disable-warning=ExperimentalWarning "$OUT/app/opencode.mjs")
   local got
-  got=$("$QEMU" -cpu cortex-a9 "$OUT/opencode-native" --version)
+  log "Check static Rust client"
+  got=$("${qemu[@]}" "$OUT/opencode-native" --version)
   [ "$got" = "opencode-native v$VERSION" ] || die "opencode-native reports '$got'"
-  got=$("${node[@]}" --version)
-  [ "${got##* }" = "v$VERSION" ] || die "opencode reports '$got'"
+  log "Check bundled Node runtime"
+  got=$("${qemu[@]}" -L "$OUT/node/glibc" "$OUT/node/bin/node" --version)
+  [ "${got##* }" = "v$VERSION" ] || die "opencode Node reports '$got'"
 
   local home port=47321 log="$WORK/smoke-server.log" pid url
   home=$(mktemp -d)
+  log "Start OpenCode server"
   HOME="$home" OPENCODE_PASSWORD=smoke "${node[@]}" serve --hostname 127.0.0.1 --port "$port" > "$log" 2>&1 &
   pid=$!
   # shellcheck disable=SC2064 # stop this server however the function ends
@@ -220,7 +226,8 @@ stage_smoke() {
   got=$(curl -fsS -m 60 -u opencode:smoke "$url/api/info" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
   [ "$got" = "$VERSION" ] || die "/api/info reports '$got'"
   curl -fsS -m 60 -u opencode:smoke "$url/api/location?directory=$home" > /dev/null
-  HOME="$home" OPENCODE_PASSWORD=smoke "$QEMU" -cpu cortex-a9 "$OUT/opencode-native" --server "$url" session list > /dev/null
+  log "Check native TUI client against the server"
+  HOME="$home" OPENCODE_PASSWORD=smoke "${qemu[@]}" "$OUT/opencode-native" --server "$url" session list > /dev/null
   # The file watcher runs once the server has subscribed; it must still be alive.
   sleep 5
   kill -0 "$pid" 2>/dev/null || { cat "$log"; die "the server died after startup"; }
