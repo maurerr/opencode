@@ -1,0 +1,75 @@
+# Nightly: mirror upstream's default branch into this fork and rebase the armv7 patch branch onto it.
+# Needs the SYNC_TOKEN secret (a token with Contents and Workflows write on this fork), because the
+# mirrored and rebased commits change workflow files, which GITHUB_TOKEN may not push.
+name: armv7 sync
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  issues: write
+
+concurrency:
+  group: armv7-sync
+
+env:
+  UPSTREAM: anomalyco/opencode
+  UPSTREAM_BRANCH: dev
+  PATCH_BRANCH: armv7
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PATCH_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Disable upstream workflows
+        # The fork carries upstream's workflows; only the armv7-* ones should run here.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow list -R "$GITHUB_REPOSITORY" --all --json id,path,state \
+            -q '.[] | select(.state == "active" and (.path | startswith(".github/workflows/armv7-") | not)) | .id' |
+            while read -r id; do gh workflow disable "$id" -R "$GITHUB_REPOSITORY" || true; done
+
+      - name: Rebase patches onto upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          git fetch --no-tags upstream '+refs/tags/*:refs/tags/*'
+
+          git push --force origin "refs/remotes/upstream/$UPSTREAM_BRANCH:refs/heads/$UPSTREAM_BRANCH"
+          git push origin --tags
+
+          if git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
+            echo "$PATCH_BRANCH already contains upstream/$UPSTREAM_BRANCH"
+            exit 0
+          fi
+
+          if ! git rebase "upstream/$UPSTREAM_BRANCH"; then
+            conflicts=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
+            git rebase --abort
+            title="armv7: patches no longer apply to upstream $UPSTREAM_BRANCH"
+            body=$(printf 'The nightly sync could not rebase `%s` onto `%s/%s` (%s).\n\nConflicting files:\n%s\n\nRun: %s/%s/actions/runs/%s' \
+              "$PATCH_BRANCH" "$UPSTREAM" "$UPSTREAM_BRANCH" "$(git rev-parse --short "upstream/$UPSTREAM_BRANCH")" \
+              "$conflicts" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+            if [ -z "$(gh issue list --state open --search "in:title \"$title\"" --json number -q '.[].number')" ]; then
+              gh issue create --title "$title" --body "$body"
+            fi
+            exit 1
+          fi
+
+          git push --force-with-lease origin "HEAD:$PATCH_BRANCH"

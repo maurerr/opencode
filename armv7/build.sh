@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# Builds the OpenCode bundle for 32-bit ARM hard-float Linux (armv7): the TypeScript server as a Node bundle run by
+# a bundled Node 22 with its own glibc, the Rust TUI client (opencode-native, static musl), and ARM builds of the
+# native modules the server loads. Every ARM binary targets the ARMv7-A baseline with VFPv3-D16 and no NEON, so the
+# bundle runs on any armv7 hard-float CPU (Cortex-A7/A8/A9/A15/...).
+#
+# Usage: build.sh <stage>...   stages: node-bundle client addons node ripgrep assemble smoke, or all
+#
+# Environment:
+#   SRC              upstream opencode checkout at the release tag (required)
+#   TAG              upstream release tag, e.g. v2.6.6 (required)
+#   OPENTUI_LIB_DIR  directory with the armv7 libopentui.a and opentui.h for the pinned OpenTUI (client stage)
+#   WORK             scratch and output directory (default: ./armv7-work)
+#   JOBS             parallel jobs (default: nproc)
+#   ARM_IMAGE        armv7 container image that builds the native modules and donates glibc (default: node:22-bookworm)
+#   QEMU             qemu-arm user emulator for the smoke test (default: qemu-arm-static)
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+: "${SRC:?SRC must name the upstream opencode checkout}"
+: "${TAG:?TAG must name the upstream release tag}"
+SRC=$(cd "$SRC" && pwd)
+VERSION=${TAG#v}
+WORK=$(mkdir -p "${WORK:-$PWD/armv7-work}" && cd "${WORK:-$PWD/armv7-work}" && pwd)
+JOBS=${JOBS:-$(nproc)}
+ARM_IMAGE=${ARM_IMAGE:-node:22-bookworm}
+QEMU=${QEMU:-qemu-arm-static}
+NODE_MAJOR=22
+NAME=opencode-server-armv7
+OUT="$WORK/$NAME"
+ARM_CFLAGS="-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
+
+log() { printf '\n==> %s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# Fails when an ARM ELF file needs more than the ARMv7-A / VFPv3-D16 baseline.
+check_baseline() {
+  local attrs
+  attrs=$(readelf -A "$1")
+  printf '%s: %s\n' "$(basename "$1")" "$(grep -E 'Tag_FP_arch|Tag_Advanced_SIMD' <<<"$attrs" | xargs)"
+  if grep -qE 'VFPv4|NEON' <<<"$attrs"; then die "$1 needs VFPv4 or NEON"; fi
+}
+
+stage_node_bundle() {
+  log "Node bundle ($TAG)"
+  (cd "$SRC" && bun install)
+  # --skip-web-ui: the browser UI needs the Rust web build; this bundle serves the API and the TUI.
+  (cd "$SRC" && OPENCODE_CHANNEL=latest OPENCODE_VERSION="$VERSION" \
+    bun run --cwd packages/cli script/build-node.ts --bundle-only --skip-install --skip-web-ui)
+  test -f "$SRC/packages/cli/dist-node/opencode.mjs"
+}
+
+stage_client() {
+  log "Rust client ($TAG)"
+  : "${OPENTUI_LIB_DIR:?OPENTUI_LIB_DIR must name the armv7 OpenTUI library directory}"
+  local cli="$SRC/packages/cli-rs"
+  (cd "$cli" && cargo fetch)
+  # opentui-sys accepts only the targets OpenTUI releases for; build a patched copy that knows armv7.
+  local crate
+  crate=$(cd "$cli" && cargo metadata --format-version 1 | python3 -c '
+import json, sys, os
+pkgs = json.load(sys.stdin)["packages"]
+print(os.path.dirname(next(p["manifest_path"] for p in pkgs if p["name"] == "opentui-sys")))')
+  rm -rf "$WORK/opentui-sys"
+  cp -a "$crate" "$WORK/opentui-sys"
+  chmod -R u+w "$WORK/opentui-sys"
+  python3 "$here/patch-opentui-sys.py" "$WORK/opentui-sys/build.rs"
+  if ! grep -q 'opentui-sys = { path = "'"$WORK/opentui-sys"'" }' "$cli/Cargo.toml"; then
+    grep -q '^\[patch.crates-io\]' "$cli/Cargo.toml" && die "$cli/Cargo.toml already has a [patch.crates-io] section"
+    printf '\n[patch.crates-io]\nopentui-sys = { path = "%s" }\n' "$WORK/opentui-sys" >> "$cli/Cargo.toml"
+  fi
+  (cd "$cli" && OPENTUI_LIB_DIR="$OPENTUI_LIB_DIR" OPENCODE_VERSION="$VERSION" \
+    CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=symbols \
+    CARGO_TARGET_DIR="$WORK/target" \
+    cargo zigbuild --release --target armv7-unknown-linux-musleabihf --bin opencode-native -j "$JOBS")
+  cp "$WORK/target/armv7-unknown-linux-musleabihf/release/opencode-native" "$WORK/opencode-native"
+  check_baseline "$WORK/opencode-native"
+}
+
+stage_addons() {
+  log "ARM native modules and glibc runtime ($ARM_IMAGE)"
+  local watcher
+  watcher=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dependencies"]["@parcel/watcher"])' \
+    "$SRC/packages/cli/package.json")
+  rm -rf "$WORK/arm" && mkdir -p "$WORK/arm"
+  docker run --rm --platform linux/arm/v7 -v "$WORK/arm:/out" \
+    -e WATCHER="$watcher" -e JOBS="$JOBS" -e CFLAGS="$ARM_CFLAGS" -e CXXFLAGS="$ARM_CFLAGS" \
+    -e npm_config_jobs="$JOBS" -e OWNER="$(id -u):$(id -g)" \
+    "$ARM_IMAGE" bash -euo pipefail -c '
+      command -v g++ >/dev/null || { apt-get update -qq && apt-get install -y -qq python3 make g++ >/dev/null; }
+      # The server loads node-pty through the @lydell/node-pty API, which ships no armv7 build; node-pty has the
+      # same API and compiles from source.
+      mkdir -p /tmp/pty && cd /tmp/pty && npm init -y >/dev/null
+      npm install --no-audit --no-fund --build-from-source node-pty@1.0.0
+      cp -a node_modules/node-pty /out/node-pty
+      # The published @parcel/watcher armv7 build needs VFPv4, which Cortex-A9 lacks.
+      cd /tmp && npm pack --silent "@parcel/watcher@$WATCHER" && tar xzf parcel-watcher-*.tgz && cd package
+      npm install --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund
+      node "$(npm root -g)/npm/node_modules/node-gyp/bin/node-gyp.js" rebuild -j "$JOBS"
+      cp build/Release/watcher.node /out/watcher.node
+      # The official armv7l Node is linked against glibc; ship the loader and libraries it needs.
+      mkdir -p /out/glibc
+      for lib in ld-linux-armhf.so.3 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 libresolv.so.2 \
+                 libnss_dns.so.2 libnss_files.so.2 libgcc_s.so.1 libstdc++.so.6 libatomic.so.1; do
+        cp -L "/lib/arm-linux-gnueabihf/$lib" /out/glibc/ 2>/dev/null || cp -L "/usr/lib/arm-linux-gnueabihf/$lib" /out/glibc/
+      done
+      chown -R "$OWNER" /out'
+  check_baseline "$WORK/arm/watcher.node"
+  check_baseline "$WORK/arm/node-pty/build/Release/pty.node"
+}
+
+stage_node() {
+  log "Node $NODE_MAJOR runtime (linux-armv7l)"
+  local version file
+  version=$(curl -fsSL https://nodejs.org/dist/index.json | python3 -c '
+import json, sys
+major = "v" + sys.argv[1] + "."
+print(next(r["version"] for r in json.load(sys.stdin) if r["version"].startswith(major) and "linux-armv7l" in r["files"]))' "$NODE_MAJOR")
+  file="node-$version-linux-armv7l.tar.xz"
+  rm -rf "$WORK/node-dl" && mkdir -p "$WORK/node-dl" && cd "$WORK/node-dl"
+  curl -fsSLO "https://nodejs.org/dist/$version/$file"
+  curl -fsSLO "https://nodejs.org/dist/$version/SHASUMS256.txt"
+  grep "  $file\$" SHASUMS256.txt | sha256sum -c -
+  tar xJf "$file"
+  mv "node-$version-linux-armv7l" "$WORK/node"
+  echo "$version" > "$WORK/node/VERSION"
+  cd - >/dev/null
+}
+
+stage_ripgrep() {
+  log "ripgrep (armv7 musl, static)"
+  local version name
+  version=$(sed -n 's/^export const VERSION = "\([^"]*\)".*/\1/p' "$SRC/packages/core/src/ripgrep/release.ts")
+  [ -n "$version" ] || die "could not read the ripgrep version"
+  name="ripgrep-$version-armv7-unknown-linux-musleabihf"
+  rm -rf "$WORK/rg-dl" && mkdir -p "$WORK/rg-dl" && cd "$WORK/rg-dl"
+  curl -fsSLO "https://github.com/BurntSushi/ripgrep/releases/download/$version/$name.tar.gz"
+  curl -fsSLO "https://github.com/BurntSushi/ripgrep/releases/download/$version/$name.tar.gz.sha256"
+  sha256sum -c "$name.tar.gz.sha256"
+  tar xzf "$name.tar.gz"
+  cp "$name/rg" "$WORK/rg"
+  cd - >/dev/null
+}
+
+# The asset path the bundle's prelude sets an environment variable to; the bundle names the x64 package directories,
+# so the ARM builds go in under those names.
+asset_key() {
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+bundle, var = sys.argv[1], sys.argv[2]
+m = re.search(r'process\.env\.' + var + r'=__ocPath\.join\(__ocAssetRoot,"([^"]+)"\)', open(bundle).read())
+if not m:
+    sys.exit(f"{var} not found in {bundle}")
+print(m.group(1))
+PY
+}
+
+stage_assemble() {
+  log "Assemble $NAME"
+  local dist="$SRC/packages/cli/dist-node" bundle
+  bundle="$dist/opencode.mjs"
+  rm -rf "$OUT"
+  mkdir -p "$OUT/app" "$OUT/node/bin" "$OUT/node/glibc/lib"
+  cp "$bundle" "$OUT/app/opencode.mjs"
+  cp -a "$dist/assets" "$OUT/app/assets"
+
+  local pty watcher rg
+  pty=$(asset_key "$bundle" OPENCODE_NODE_PTY_PATH)       # <package>/lib/index.js
+  watcher=$(asset_key "$bundle" OPENCODE_PARCEL_WATCHER_PATH)
+  rg=$(asset_key "$bundle" OPENCODE_RIPGREP_PATH)
+  pty=${pty%/lib/index.js}
+  rm -rf "$OUT/app/assets/$pty"
+  cp -a "$WORK/arm/node-pty" "$OUT/app/assets/$pty"
+  mkdir -p "$(dirname "$OUT/app/assets/$watcher")" "$(dirname "$OUT/app/assets/$rg")"
+  cp "$WORK/arm/watcher.node" "$OUT/app/assets/$watcher"
+  cp "$WORK/rg" "$OUT/app/assets/$rg"
+
+  cp "$WORK/node/bin/node" "$OUT/node/bin/node"
+  cp "$WORK/node/LICENSE" "$OUT/node/LICENSE"
+  cp "$WORK/node/VERSION" "$OUT/node/VERSION"
+  cp "$WORK"/arm/glibc/* "$OUT/node/glibc/lib/"
+  cp "$WORK/opencode-native" "$OUT/opencode-native"
+  cp "$here/files/node-run" "$OUT/node/run"
+  cp "$here/files/opencode" "$here/files/opencode-serve" "$here/files/launch.sh" "$OUT/"
+  sed -e "s/@VERSION@/$VERSION/g" -e "s/@NODE@/$(cat "$WORK/node/VERSION")/g" "$here/files/README.txt" > "$OUT/README.txt"
+  chmod +x "$OUT/node/run" "$OUT/opencode" "$OUT/opencode-serve" "$OUT/launch.sh" "$OUT/opencode-native" "$OUT/node/bin/node"
+  (cd "$OUT" && find . -type f ! -name checksums.sha256 -print0 | sort -z | xargs -0 sha256sum > checksums.sha256)
+
+  local archive="$WORK/opencode-$TAG-linux-armv7.tar.gz"
+  tar -czf "$archive" -C "$WORK" "$NAME"
+  (cd "$WORK" && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
+  ls -lh "$archive"
+}
+
+stage_smoke() {
+  log "Smoke test under $QEMU -cpu cortex-a9"
+  local node=("$QEMU" -cpu cortex-a9 "$OUT/node/glibc/lib/ld-linux-armhf.so.3" --library-path "$OUT/node/glibc/lib"
+    "$OUT/node/bin/node" --use-system-ca --disable-warning=ExperimentalWarning "$OUT/app/opencode.mjs")
+  local got
+  got=$("$QEMU" -cpu cortex-a9 "$OUT/opencode-native" --version)
+  [ "$got" = "opencode-native v$VERSION" ] || die "opencode-native reports '$got'"
+  got=$("${node[@]}" --version)
+  [ "${got##* }" = "v$VERSION" ] || die "opencode reports '$got'"
+
+  local home port=47321 log="$WORK/smoke-server.log" pid url
+  home=$(mktemp -d)
+  HOME="$home" OPENCODE_PASSWORD=smoke "${node[@]}" serve --hostname 127.0.0.1 --port "$port" > "$log" 2>&1 &
+  pid=$!
+  # shellcheck disable=SC2064 # stop this server however the function ends
+  trap "kill $pid 2>/dev/null || true" EXIT
+  for _ in $(seq 1 120); do
+    grep -q 'listening' "$log" && break
+    kill -0 "$pid" 2>/dev/null || { cat "$log"; die "the server exited"; }
+    sleep 2
+  done
+  grep -q 'listening' "$log" || { cat "$log"; die "the server did not start"; }
+  url="http://127.0.0.1:$port"
+  got=$(curl -fsS -m 60 -u opencode:smoke "$url/api/info" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+  [ "$got" = "$VERSION" ] || die "/api/info reports '$got'"
+  curl -fsS -m 60 -u opencode:smoke "$url/api/location?directory=$home" > /dev/null
+  HOME="$home" OPENCODE_PASSWORD=smoke "$QEMU" -cpu cortex-a9 "$OUT/opencode-native" --server "$url" session list > /dev/null
+  # The file watcher runs once the server has subscribed; it must still be alive.
+  sleep 5
+  kill -0 "$pid" 2>/dev/null || { cat "$log"; die "the server died after startup"; }
+  echo "smoke test passed: $TAG"
+}
+
+[ $# -gt 0 ] || set -- all
+for stage in "$@"; do
+  case $stage in
+    all) for s in node-bundle client addons node ripgrep assemble smoke; do "$0" "$s"; done ;;
+    node-bundle) stage_node_bundle ;;
+    client) stage_client ;;
+    addons) stage_addons ;;
+    node) stage_node ;;
+    ripgrep) stage_ripgrep ;;
+    assemble) stage_assemble ;;
+    smoke) stage_smoke ;;
+    *) die "unknown stage: $stage" ;;
+  esac
+done
