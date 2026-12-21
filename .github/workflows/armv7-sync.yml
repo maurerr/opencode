@@ -57,7 +57,6 @@ jobs:
           git fetch --no-tags upstream "+refs/heads/$UPSTREAM_BRANCH:refs/remotes/upstream/$UPSTREAM_BRANCH"
           git fetch --no-tags upstream "+refs/tags/*:refs/tags/*"
           git push --force origin "refs/remotes/upstream/$UPSTREAM_BRANCH:refs/heads/$UPSTREAM_BRANCH"
-          git push origin --tags
           if ! git merge-base --is-ancestor "upstream/$UPSTREAM_BRANCH" HEAD; then
             if ! git rebase "upstream/$UPSTREAM_BRANCH"; then
               conflicts=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
