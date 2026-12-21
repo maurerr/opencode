@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds the OpenCode bundle for 32-bit ARM hard-float Linux (armv7): the TypeScript server as a Node bundle run by
 # a bundled Node 22 with its own glibc, the Rust TUI client (opencode-native, static musl), and ARM builds of the
-# native modules the server loads. Every ARM binary targets the ARMv7-A baseline with VFPv3-D16 and no NEON, so the
-# bundle runs on any armv7 hard-float CPU (Cortex-A7/A8/A9/A15/...).
+# native modules the server loads. The Rust client and addons target ARMv7-A/VFPv3-D16 without NEON. The official
+# armv7l Node runtime also uses NEON, so the supported device baseline is ARMv7 hard-float + NEON (including the A9).
 #
 # Usage: build.sh <stage>...   stages: node-bundle client addons node ripgrep assemble smoke, or all
 #
@@ -33,12 +33,12 @@ ARM_CFLAGS="-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
 log() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-# Fails when an ARM ELF file needs more than the ARMv7-A / VFPv3-D16 baseline.
+# Fails when an ARM ELF file needs VFPv4; NEON is allowed for the Node armv7l runtime.
 check_baseline() {
   local attrs
   attrs=$(readelf -A "$1")
   printf '%s: %s\n' "$(basename "$1")" "$(grep -E 'Tag_FP_arch|Tag_Advanced_SIMD' <<<"$attrs" | xargs)"
-  if grep -qE 'VFPv4|NEON' <<<"$attrs"; then die "$1 needs VFPv4 or NEON"; fi
+  if grep -q 'VFPv4' <<<"$attrs"; then die "$1 needs VFPv4"; fi
 }
 
 stage_node_bundle() {
@@ -124,6 +124,7 @@ print(next(r["version"] for r in json.load(sys.stdin) if r["version"].startswith
   tar xJf "$file"
   mv "node-$version-linux-armv7l" "$WORK/node"
   echo "$version" > "$WORK/node/VERSION"
+  check_baseline "$WORK/node/bin/node"
   cd - >/dev/null
 }
 
@@ -139,6 +140,7 @@ stage_ripgrep() {
   sha256sum -c "$name.tar.gz.sha256"
   tar xzf "$name.tar.gz"
   cp "$name/rg" "$WORK/rg"
+  check_baseline "$WORK/rg"
   cd - >/dev/null
 }
 

@@ -16,8 +16,9 @@ and run `./launch.sh`; its `README.txt` covers the rest.
 - The native modules the server loads are ARM builds: node-pty (the `@lydell/node-pty` API, which has no armv7
   build), `@parcel/watcher` rebuilt for VFPv3-D16 (the published armv7 build needs VFPv4), and ripgrep's static
   musl build.
-- Every ARM binary targets ARMv7-A with VFPv3-D16 and no NEON, so any armv7 hard-float CPU works. The build fails if
-  one needs more.
+- The Rust client and native addons target ARMv7-A/VFPv3-D16 without NEON. The bundled official armv7l Node runtime
+  requires NEON, so devices need ARMv7 hard-float with NEON (including the Turris Cortex-A9). The build rejects
+  VFPv4-dependent components.
 - The OpenTUI library comes from the `opentui` fork's `vX.Y.Z-armv7` release for the version the tag pins.
 
 Not included: the browser web UI, the persistent PTY helper and fast file search (no armv7 builds).
@@ -38,8 +39,9 @@ SRC=$PWD/src TAG=v2.6.6 OPENTUI_LIB_DIR=/path/to/opentui-native-armv7 armv7/buil
 
 - `armv7 sync` (nightly): disables upstream's workflows in this fork, mirrors upstream `dev` and its tags, and
   rebases `armv7` onto it. If that fails, it opens an issue.
-- `armv7 release` (after each sync, or by hand with a tag): builds upstream's latest release, smoke-tests it under
-  qemu as a Cortex-A9 (server start, API, native client), and publishes `<tag>-armv7` if it does not exist yet.
+- `armv7 release` (hourly tag poll, after each sync, or by hand with a tag): checks upstream's stable semver tags,
+  builds the newest one if `<tag>-armv7` does not exist, smoke-tests it under qemu as a Cortex-A9 (server start,
+  API, native client), and publishes `<tag>-armv7`.
 
 The sync needs a `SYNC_TOKEN` secret: a token with Contents and Workflows write access to this fork, because the
 mirrored commits change workflow files, which the default `GITHUB_TOKEN` may not push.

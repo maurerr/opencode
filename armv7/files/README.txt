@@ -19,8 +19,9 @@ Contents
 
 Requirements
 ------------
-- 32-bit ARM Linux, hard-float (armhf). Every binary targets ARMv7-A with VFPv3-D16 and no NEON, so any armv7
-  hard-float CPU works (Cortex-A7/A8/A9/A15/...).
+- 32-bit ARM Linux, hard-float (armhf). The Rust client and native addons target ARMv7-A/VFPv3-D16 without NEON;
+  the bundled official armv7l Node runtime requires NEON. Use an ARMv7 hard-float CPU with NEON (including the
+  Turris Cortex-A9).
 - The system needs no glibc: node/run uses the bundled loader, and the rest is static.
 
 Run
