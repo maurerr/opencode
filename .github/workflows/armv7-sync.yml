@@ -168,13 +168,16 @@ jobs:
 
       - name: Publish ARMv7 release
         if: env.BUILD_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
           set -euo pipefail
           release="$TAG-armv7"
           archive="$RUNNER_TEMP/armv7-work/opencode-server-armv7.tar.gz"
           git push origin "refs/tags/$TAG:refs/tags/$TAG"
-          gh release delete "$release" --yes --cleanup-tag 2>/dev/null || true
+          gh release delete "$release" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           gh release create "$release" "$archive" "$archive.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$TAG" \
             --title "OpenCode $TAG for armv7" \
             --notes "OpenCode $TAG for 32-bit ARM hard-float Linux. The Rust client and addons target ARMv7-A/VFPv3-D16 without NEON; the bundled official armv7l Node runtime also requires NEON (Turris Cortex-A9 is supported). This is a headless server bundle with the native terminal UI; no browser web UI. Not an official release."
