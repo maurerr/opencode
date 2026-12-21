@@ -1,18 +1,20 @@
-# Builds the OpenCode armv7 bundle (Rust TUI client + TypeScript server on a bundled Node) from upstream's latest
-# release tag and publishes it as the release <tag>-armv7. Runs after each sync, or by hand for any tag.
+# Polls upstream tags hourly. When the latest stable vX.Y.Z tag has no vX.Y.Z-armv7 release, builds the full armv7
+# bundle and publishes it. Also runs after syncs and manually for a selected tag.
 #
 # The OpenTUI native library comes from the <owner>/opentui fork's release v<version>-armv7 for the OpenTUI version
 # the tag pins; if that release is missing, run the opentui fork's "armv7 release" workflow for it first.
 name: armv7 release
 
 on:
+  schedule:
+    - cron: "37 * * * *"
   workflow_run:
     workflows: ["armv7 sync"]
     types: [completed]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Upstream tag to build (default: upstream's latest release)"
+        description: "Upstream vX.Y.Z tag to build (default: newest stable upstream tag)"
         required: false
       force:
         description: "Rebuild even if the release exists"
@@ -46,7 +48,19 @@ jobs:
           FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
-          tag="${INPUT_TAG:-$(gh release view -R "$UPSTREAM" --json tagName -q .tagName)}"
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            tags=$(git ls-remote --tags --refs "https://github.com/$UPSTREAM.git" |
+              sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+            tag=$(printf '%s\n' "$tags" | sort -V | tail -n 1)
+          fi
+          if [ -z "$tag" ]; then
+            echo "No stable upstream tags found"
+            echo "tag=none" >> "$GITHUB_OUTPUT"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release tag: $tag"; exit 1; }
           build=true
           if [ "$FORCE" != "true" ] && gh release view "$tag-armv7" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             build=false
@@ -153,7 +167,9 @@ jobs:
           release="$TAG-armv7"
           archive="$WORK/opencode-$TAG-linux-armv7.tar.gz"
           gh release delete "$release" --yes --cleanup-tag 2>/dev/null || true
+          git -C fork fetch --no-tags "https://github.com/$UPSTREAM.git" "+refs/tags/$TAG:refs/tags/$TAG"
+          git -C fork push origin "refs/tags/$TAG:refs/tags/$TAG"
           gh release create "$release" "$archive" "$archive.sha256" \
-            --target "$(git -C fork rev-parse HEAD)" \
+            --target "$TAG" \
             --title "OpenCode $TAG for armv7" \
-            --notes "OpenCode $TAG for 32-bit ARM hard-float Linux (ARMv7-A, VFPv3-D16, no NEON), built from the upstream tag with the tooling on \`$PATCH_BRANCH\`. The TUI is the Rust client; the server is OpenCode's TypeScript server on a bundled Node with its own glibc. Extract and run \`./launch.sh\`. Not an official release."
+            --notes "OpenCode $TAG for 32-bit ARM hard-float Linux, built from the upstream tag with the tooling on \`$PATCH_BRANCH\`. The Rust client/native addons use ARMv7-A/VFPv3-D16; the bundled Node armv7l runtime also requires NEON (Turris Cortex-A9 is supported). The TUI is the Rust client; the server is TypeScript on bundled Node with its own glibc. Extract and run \`./launch.sh\`. Not an official release."

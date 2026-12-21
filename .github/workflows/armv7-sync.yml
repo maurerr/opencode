@@ -48,8 +48,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream "https://github.com/$UPSTREAM.git"
-          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
-          git fetch --no-tags upstream '+refs/tags/*:refs/tags/*'
+          git fetch --no-tags upstream "+refs/heads/$UPSTREAM_BRANCH:refs/remotes/upstream/$UPSTREAM_BRANCH"
+          git fetch --no-tags upstream "+refs/tags/*:refs/tags/*"
 
           git push --force origin "refs/remotes/upstream/$UPSTREAM_BRANCH:refs/heads/$UPSTREAM_BRANCH"
           git push origin --tags
