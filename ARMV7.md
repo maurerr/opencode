@@ -37,11 +37,10 @@ SRC=$PWD/src TAG=v2.6.6 OPENTUI_LIB_DIR=/path/to/opentui-native-armv7 armv7/buil
 
 ## Automation
 
-- `armv7 sync` (nightly): disables upstream's workflows in this fork, mirrors upstream `dev` and its tags, and
-  rebases `armv7` onto it. If that fails, it opens an issue.
-- `armv7 release` (hourly tag poll, after each sync, or by hand with a tag): checks upstream's stable semver tags,
-  builds the newest one if `<tag>-armv7` does not exist, smoke-tests it under qemu as a Cortex-A9 (server start,
-  API, native client), and publishes `<tag>-armv7`.
+- The single-job `armv7 nightly` workflow runs once a night: disables inherited upstream workflows, syncs upstream `dev`
+  and tags, rebases `armv7` (opening an issue on conflicts), then checks the newest stable tag and builds/publishes it
+  if `<tag>-armv7` does not exist. You can dispatch it manually with a specific tag for backfills. Each build is
+  smoke-tested under qemu as a Cortex-A9 (server start, API, native client).
 
 The sync needs a `SYNC_TOKEN` secret: a token with Contents and Workflows write access to this fork, because the
 mirrored commits change workflow files, which the default `GITHUB_TOKEN` may not push.
