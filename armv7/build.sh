@@ -207,7 +207,8 @@ stage_smoke() {
   [ "$got" = "opencode-native v$VERSION" ] || die "opencode-native reports '$got'"
   log "Check bundled Node runtime"
   got=$("${qemu[@]}" -L "$OUT/node/glibc" "$OUT/node/bin/node" --version)
-  [ "${got##* }" = "v$VERSION" ] || die "opencode Node reports '$got'"
+  node_version=$(cat "$WORK/node/VERSION")
+  [ "$got" = "$node_version" ] || die "bundled Node reports '$got', expected '$node_version'"
 
   local home port=47321 log="$WORK/smoke-server.log" pid url
   home=$(mktemp -d)
