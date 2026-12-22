@@ -1,4 +1,4 @@
-# One nightly job: sync upstream, poll its stable tags, and build/publish the newest missing armv7 release.
+# One nightly job: sync upstream, select the newest stable server and native-client tags, and publish their ARMv7 bundle.
 name: armv7 nightly
 
 on:
@@ -188,7 +188,6 @@ jobs:
         env:
           SRC: ${{ runner.temp }}/opencode-src
           NATIVE_SRC: ${{ runner.temp }}/opencode-native-src
-          NATIVE_VERSION: ${{ env.NATIVE_VERSION }}
           WORK: ${{ runner.temp }}/armv7-work
           QEMU: qemu-arm-static
         run: armv7/build.sh all
@@ -201,7 +200,7 @@ jobs:
           set -euo pipefail
           release="$TAG-armv7"
           archive="$RUNNER_TEMP/armv7-work/opencode-$TAG-linux-armv7.tar.gz"
-          git push origin "refs/tags/$TAG:refs/tags/$TAG"
+          git push --force origin "refs/tags/$TAG:refs/tags/$TAG"
           gh release delete "$release" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
           notes=$(printf '%s\n\n%s\n%s\n\n%s\n' \
             "Server source: $TAG ($SERVER_COMMIT)" \
