@@ -11,12 +11,13 @@ and run `./launch.sh`; its `README.txt` covers the rest.
 
 - The TUI is the Rust client, `opencode-native`, built static for `armv7-unknown-linux-musleabihf`.
 - The server is OpenCode's TypeScript server as a Node bundle (`build-node.ts --bundle-only --skip-web-ui`, on the
-  `latest` channel so the release's version and channel match upstream's), run by Node 22 `linux-armv7l`. Node ships
-  with its glibc loader and libraries, so the target system needs no glibc.
+  `latest` channel so the release's version and channel match upstream's), run by Node 26 from the
+  [`maurerr/node-26`](https://github.com/maurerr/node-26/releases) releases (upstream ships no 32-bit ARM builds).
+  The bundle carries the matching trixie glibc loader and libraries, so the target system needs no glibc.
 - The native modules the server loads are ARM builds: node-pty (the `@lydell/node-pty` API, which has no armv7
   build), `@parcel/watcher` rebuilt for VFPv3-D16 (the published armv7 build needs VFPv4), and ripgrep's static
   musl build.
-- The Rust client and native addons target ARMv7-A/VFPv3-D16 without NEON. The bundled official armv7l Node runtime
+- The Rust client and native addons target ARMv7-A/VFPv3-D16 without NEON. The bundled Node 26 armv7 runtime
   requires NEON, so devices need ARMv7 hard-float with NEON (including the Turris Cortex-A9). The build rejects
   VFPv4-dependent components.
 - The OpenTUI library comes from the `opentui` fork's `vX.Y.Z-armv7` release for the version the tag pins.

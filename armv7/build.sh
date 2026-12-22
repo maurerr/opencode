@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds an ARMv7 bundle from two independent upstream revisions: the TypeScript server at TAG and the Rust
-# opencode-native TUI client at NATIVE_VERSION. The Rust client is static musl; the server runs on bundled Node 22.
-# The Rust client and native addons target ARMv7-A/VFPv3-D16 without NEON. The official armv7l Node runtime also
-# uses NEON, so the supported device baseline is ARMv7 hard-float + NEON (including the Turris Omnia Cortex-A9).
+# opencode-native TUI client at NATIVE_VERSION. The Rust client is static musl; the server runs on the bundled
+# Node 26 ARMv7 runtime from the maurerr/node-26 releases (upstream ships no 32-bit ARM builds). The Rust client
+# and native addons target ARMv7-A/VFPv3-D16 without NEON. The Node 26 armv7 runtime also uses NEON, so the
+# supported device baseline is ARMv7 hard-float + NEON (including the Turris Omnia Cortex-A9).
 #
 # Usage: build.sh <stage>...   stages: node-bundle client addons node ripgrep assemble smoke, or all
 #
@@ -14,7 +15,12 @@
 #   OPENTUI_LIB_DIR  directory with the armv7 libopentui.a and opentui.h for the native client's OpenTUI pin
 #   WORK             scratch and output directory (default: ./armv7-work)
 #   JOBS             parallel jobs (default: nproc)
-#   ARM_IMAGE        armv7 container image that builds the native modules and donates glibc (default: node:22-bookworm)
+#   ARM_IMAGE        armv7 container image that builds the native modules (default: node:22-bookworm; the addons
+#                    are compiled against the Node 26 headers via npm_config_target)
+#   GLIBC_IMAGE      armv7 container image donating the glibc runtime the Node 26 binary needs (default:
+#                    arm32v7/debian:trixie; Node 26 requires GLIBC_2.38+/GLIBCXX_3.4.32)
+#   NODE_VERSION     Node version to bundle, e.g. 26.15.1 (default: latest maurerr/node-26 release)
+#   NODE_RELEASE_REPO  GitHub repo whose releases provide the Node runtime (default: maurerr/node-26)
 #   QEMU             qemu-arm user emulator for the smoke test (default: qemu-arm-static)
 set -euo pipefail
 
@@ -29,8 +35,17 @@ VERSION=${TAG#v}
 WORK=$(mkdir -p "${WORK:-$PWD/armv7-work}" && cd "${WORK:-$PWD/armv7-work}" && pwd)
 JOBS=${JOBS:-$(nproc)}
 ARM_IMAGE=${ARM_IMAGE:-node:22-bookworm}
+GLIBC_IMAGE=${GLIBC_IMAGE:-arm32v7/debian:trixie}
 QEMU=${QEMU:-qemu-arm-static}
-NODE_MAJOR=22
+NODE_RELEASE_REPO=${NODE_RELEASE_REPO:-maurerr/node-26}
+if [ -z "${NODE_VERSION:-}" ]; then
+  # Newest published release in the Node 26 repo, e.g. v26.15.1-armv7 -> 26.15.1.
+  NODE_VERSION=$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+    "https://github.com/${NODE_RELEASE_REPO}/releases/latest")
+  NODE_VERSION=${NODE_VERSION##*/}
+  NODE_VERSION=${NODE_VERSION%-armv7}
+fi
+NODE_VERSION=${NODE_VERSION#v}
 NAME=opencode-server-armv7
 OUT="$WORK/$NAME"
 ARM_CFLAGS="-march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=hard"
@@ -83,18 +98,27 @@ print(os.path.dirname(next(p["manifest_path"] for p in pkgs if p["name"] == "ope
 }
 
 stage_addons() {
-  log "ARM native modules and glibc runtime ($ARM_IMAGE)"
+  log "ARM native modules ($ARM_IMAGE) and glibc runtime ($GLIBC_IMAGE)"
   local watcher
   watcher=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dependencies"]["@parcel/watcher"])' \
     "$SRC/packages/cli/package.json")
   rm -rf "$WORK/arm" && mkdir -p "$WORK/arm"
+  # Pass any proxy from the host environment through (unset on CI runners).
+  local -a proxy_args=()
+  local v
+  for v in HTTP_PROXY HTTPS_PROXY http_proxy https_proxy; do
+    [ -n "${!v:-}" ] && proxy_args+=(-e "$v=${!v}")
+  done
   docker run --rm --platform linux/arm/v7 -v "$WORK/arm:/out" \
     -e WATCHER="$watcher" -e JOBS="$JOBS" -e CFLAGS="$ARM_CFLAGS" -e CXXFLAGS="$ARM_CFLAGS" \
     -e npm_config_jobs="$JOBS" -e OWNER="$(id -u):$(id -g)" \
+    -e npm_config_target="$NODE_VERSION" -e npm_config_disturl=https://nodejs.org/download/release \
+    "${proxy_args[@]}" \
     "$ARM_IMAGE" bash -euo pipefail -c '
       command -v g++ >/dev/null || { apt-get update -qq && apt-get install -y -qq python3 make g++ >/dev/null; }
       # The server loads node-pty through the @lydell/node-pty API, which ships no armv7 build; node-pty has the
-      # same API and compiles from source.
+      # same API and compiles from source. Both addons are built against the Node 26 headers (npm_config_target),
+      # regardless of the container Node version.
       mkdir -p /tmp/pty && cd /tmp/pty && npm init -y >/dev/null
       npm install --no-audit --no-fund --build-from-source node-pty@1.0.0
       cp -a node_modules/node-pty /out/node-pty
@@ -103,11 +127,17 @@ stage_addons() {
       npm install --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund
       node "$(npm root -g)/npm/node_modules/node-gyp/bin/node-gyp.js" rebuild -j "$JOBS"
       cp build/Release/watcher.node /out/watcher.node
-      # The official armv7l Node is linked against glibc; ship the loader and libraries it needs.
+      chown -R "$OWNER" /out'
+  # The bundled Node 26 is linked against trixie glibc (GLIBC_2.38+, GLIBCXX_3.4.32); donate that runtime here
+  # instead of the addon image's older bookworm libraries. Addons built above only use older symbols, which the
+  # newer glibc remains compatible with.
+  docker run --rm --platform linux/arm/v7 -v "$WORK/arm:/out" -e OWNER="$(id -u):$(id -g)" \
+    "$GLIBC_IMAGE" bash -euo pipefail -c '
       mkdir -p /out/glibc
       for lib in ld-linux-armhf.so.3 libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 libresolv.so.2 \
                  libnss_dns.so.2 libnss_files.so.2 libgcc_s.so.1 libstdc++.so.6 libatomic.so.1; do
-        cp -L "/lib/arm-linux-gnueabihf/$lib" /out/glibc/ 2>/dev/null || cp -L "/usr/lib/arm-linux-gnueabihf/$lib" /out/glibc/
+        cp -L "/lib/arm-linux-gnueabihf/$lib" /out/glibc/ 2>/dev/null \
+          || cp -L "/usr/lib/arm-linux-gnueabihf/$lib" /out/glibc/ 2>/dev/null || true
       done
       chown -R "$OWNER" /out'
   check_baseline "$WORK/arm/watcher.node"
@@ -115,22 +145,24 @@ stage_addons() {
 }
 
 stage_node() {
-  log "Node $NODE_MAJOR runtime (linux-armv7l)"
-  local version file
-  version=$(curl -fsSL https://nodejs.org/dist/index.json | python3 -c '
-import json, sys
-major = "v" + sys.argv[1] + "."
-print(next(r["version"] for r in json.load(sys.stdin) if r["version"].startswith(major) and "linux-armv7l" in r["files"]))' "$NODE_MAJOR")
-  file="node-$version-linux-armv7l.tar.xz"
-  rm -rf "$WORK/node-dl" && mkdir -p "$WORK/node-dl" && cd "$WORK/node-dl"
-  curl -fsSLO "https://nodejs.org/dist/$version/$file"
-  curl -fsSLO "https://nodejs.org/dist/$version/SHASUMS256.txt"
-  grep "  $file\$" SHASUMS256.txt | sha256sum -c -
-  tar xJf "$file"
-  mv "node-$version-linux-armv7l" "$WORK/node"
-  echo "$version" > "$WORK/node/VERSION"
+  # Upstream ships no 32-bit ARM builds; the runtime comes from the maurerr/node-26 releases
+  # (cross-built for ARMv7 hard-float/NEON). The release tarball carries ./usr/local/bin/node.
+  local version="v$NODE_VERSION" file="node-v$NODE_VERSION-linux-armv7.tar.gz"
+  log "Node $version runtime ($NODE_RELEASE_REPO release)"
+  rm -rf "$WORK/node-dl" "$WORK/node" && mkdir -p "$WORK/node-dl"
+  (
+    cd "$WORK/node-dl"
+    curl -fsSLO "https://github.com/${NODE_RELEASE_REPO}/releases/download/${version}-armv7/$file"
+    curl -fsSLO "https://github.com/${NODE_RELEASE_REPO}/releases/download/${version}-armv7/$file.sha256"
+    sha256sum -c "$file.sha256"
+    tar xzf "$file"
+  )
+  mkdir -p "$WORK/node/bin"
+  cp "$WORK/node-dl/usr/local/bin/node" "$WORK/node/bin/node"
+  # The release tarball has no top-level LICENSE; take it from the matching Node tag.
+  curl -fsSL "https://raw.githubusercontent.com/nodejs/node/$version/LICENSE" -o "$WORK/node/LICENSE"
+  printf '%s\n' "$version" > "$WORK/node/VERSION"
   check_baseline "$WORK/node/bin/node"
-  cd - >/dev/null
 }
 
 stage_ripgrep() {
