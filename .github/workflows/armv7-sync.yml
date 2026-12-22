@@ -3,7 +3,7 @@ name: armv7 nightly
 
 on:
   schedule:
-    - cron: "17 2 * * *"
+    - cron: "23 2 * * *"
   workflow_dispatch:
     inputs:
       tag:
