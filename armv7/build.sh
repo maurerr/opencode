@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Builds the OpenCode bundle for 32-bit ARM hard-float Linux (armv7): the TypeScript server as a Node bundle run by
-# a bundled Node 22 with its own glibc, the Rust TUI client (opencode-native, static musl), and ARM builds of the
-# native modules the server loads. The Rust client and addons target ARMv7-A/VFPv3-D16 without NEON. The official
-# armv7l Node runtime also uses NEON, so the supported device baseline is ARMv7 hard-float + NEON (including the A9).
+# Builds an ARMv7 bundle from two independent upstream revisions: the TypeScript server at TAG and the Rust
+# opencode-native TUI client at NATIVE_VERSION. The Rust client is static musl; the server runs on bundled Node 22.
+# The Rust client and native addons target ARMv7-A/VFPv3-D16 without NEON. The official armv7l Node runtime also
+# uses NEON, so the supported device baseline is ARMv7 hard-float + NEON (including the Turris Omnia Cortex-A9).
 #
 # Usage: build.sh <stage>...   stages: node-bundle client addons node ripgrep assemble smoke, or all
 #
 # Environment:
-#   SRC              upstream opencode checkout at the release tag (required)
-#   TAG              upstream release tag, e.g. v2.6.6 (required)
-#   OPENTUI_LIB_DIR  directory with the armv7 libopentui.a and opentui.h for the pinned OpenTUI (client stage)
+#   SRC              upstream OpenCode server checkout at TAG (required)
+#   NATIVE_SRC       upstream opencode-native source checkout at its cli-rs tag (required)
+#   TAG              upstream stable server tag, e.g. v2.6.7 (required)
+#   NATIVE_VERSION   opencode-native version, e.g. 0.1.0-preview.8 (required)
+#   OPENTUI_LIB_DIR  directory with the armv7 libopentui.a and opentui.h for the native client's OpenTUI pin
 #   WORK             scratch and output directory (default: ./armv7-work)
 #   JOBS             parallel jobs (default: nproc)
 #   ARM_IMAGE        armv7 container image that builds the native modules and donates glibc (default: node:22-bookworm)
@@ -17,9 +19,12 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-: "${SRC:?SRC must name the upstream opencode checkout}"
-: "${TAG:?TAG must name the upstream release tag}"
+: "${SRC:?SRC must name the upstream OpenCode server checkout}"
+: "${NATIVE_SRC:?NATIVE_SRC must name the upstream opencode-native source checkout}"
+: "${TAG:?TAG must name the upstream server release tag}"
+: "${NATIVE_VERSION:?NATIVE_VERSION must name the opencode-native version}"
 SRC=$(cd "$SRC" && pwd)
+NATIVE_SRC=$(cd "$NATIVE_SRC" && pwd)
 VERSION=${TAG#v}
 WORK=$(mkdir -p "${WORK:-$PWD/armv7-work}" && cd "${WORK:-$PWD/armv7-work}" && pwd)
 JOBS=${JOBS:-$(nproc)}
@@ -51,9 +56,9 @@ stage_node_bundle() {
 }
 
 stage_client() {
-  log "Rust client ($TAG)"
+  log "Rust client ($NATIVE_VERSION)"
   : "${OPENTUI_LIB_DIR:?OPENTUI_LIB_DIR must name the armv7 OpenTUI library directory}"
-  local cli="$SRC/packages/cli-rs"
+  local cli="$NATIVE_SRC/packages/cli-rs"
   (cd "$cli" && cargo fetch)
   # opentui-sys accepts only the targets OpenTUI releases for; build a patched copy that knows armv7.
   local crate
@@ -69,7 +74,7 @@ print(os.path.dirname(next(p["manifest_path"] for p in pkgs if p["name"] == "ope
     grep -q '^\[patch.crates-io\]' "$cli/Cargo.toml" && die "$cli/Cargo.toml already has a [patch.crates-io] section"
     printf '\n[patch.crates-io]\nopentui-sys = { path = "%s" }\n' "$WORK/opentui-sys" >> "$cli/Cargo.toml"
   fi
-  (cd "$cli" && OPENTUI_LIB_DIR="$OPENTUI_LIB_DIR" OPENCODE_VERSION="$VERSION" \
+  (cd "$cli" && OPENTUI_LIB_DIR="$OPENTUI_LIB_DIR" OPENCODE_VERSION="$NATIVE_VERSION" \
     CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=symbols \
     CARGO_TARGET_DIR="$WORK/target" \
     cargo zigbuild --release --target armv7-unknown-linux-musleabihf --bin opencode-native -j "$JOBS")
@@ -184,7 +189,10 @@ stage_assemble() {
   cp "$WORK/opencode-native" "$OUT/opencode-native"
   cp "$here/files/node-run" "$OUT/node/run"
   cp "$here/files/opencode" "$here/files/opencode-serve" "$here/files/launch.sh" "$OUT/"
-  sed -e "s/@VERSION@/$VERSION/g" -e "s/@NODE@/$(cat "$WORK/node/VERSION")/g" "$here/files/README.txt" > "$OUT/README.txt"
+  # The native client's updater requires the bundled server executable and this companion version file.
+  printf '%s\n' "$VERSION" > "$OUT/opencode.version"
+  sed -e "s/@VERSION@/$VERSION/g" -e "s/@NATIVE_VERSION@/$NATIVE_VERSION/g" \
+    -e "s/@NODE@/$(cat "$WORK/node/VERSION")/g" "$here/files/README.txt" > "$OUT/README.txt"
   chmod +x "$OUT/node/run" "$OUT/opencode" "$OUT/opencode-serve" "$OUT/launch.sh" "$OUT/opencode-native" "$OUT/node/bin/node"
   (cd "$OUT" && find . -type f ! -name checksums.sha256 -print0 | sort -z | xargs -0 sha256sum > checksums.sha256)
 
@@ -204,7 +212,7 @@ stage_smoke() {
   local got
   log "Check static Rust client"
   got=$("${qemu[@]}" "$OUT/opencode-native" --version)
-  [ "$got" = "opencode-native v$VERSION" ] || die "opencode-native reports '$got'"
+  [ "$got" = "opencode-native v$NATIVE_VERSION" ] || die "opencode-native reports '$got', expected opencode-native v$NATIVE_VERSION"
   log "Check bundled Node runtime"
   got=$("${qemu[@]}" -L "$OUT/node/glibc" "$OUT/node/bin/node" --version)
   node_version=$(cat "$WORK/node/VERSION")
@@ -232,7 +240,7 @@ stage_smoke() {
   # The file watcher runs once the server has subscribed; it must still be alive.
   sleep 5
   kill -0 "$pid" 2>/dev/null || { cat "$log"; die "the server died after startup"; }
-  echo "smoke test passed: $TAG"
+  echo "smoke test passed: server $TAG, native client $NATIVE_VERSION"
 }
 
 [ $# -gt 0 ] || set -- all
