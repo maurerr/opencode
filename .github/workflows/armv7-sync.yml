@@ -7,7 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Specific upstream vX.Y.Z tag (default: newest stable tag)"
+        description: "Specific upstream vX.Y.Z server tag (default: newest stable tag)"
+        required: false
+      native_tag:
+        description: "Specific upstream cli-rs-vX.Y.Z[-preview.N] tag (default: newest native-client tag)"
         required: false
       force:
         description: "Rebuild even if the armv7 release already exists"
@@ -28,6 +31,7 @@ env:
   PATCH_BRANCH: armv7
   OPENTUI_REPO: ${{ github.repository_owner }}/opentui
   INPUT_TAG: ${{ inputs.tag }}
+  INPUT_NATIVE_TAG: ${{ inputs.native_tag }}
   FORCE: ${{ inputs.force }}
   GH_TOKEN: ${{ github.token }}
 
@@ -73,31 +77,53 @@ jobs:
             git push --force-with-lease origin "HEAD:$PATCH_BRANCH"
           fi
 
-      - name: Poll upstream tags
+      - name: Poll upstream server and native-client tags
         run: |
           set -euo pipefail
-          tag="${INPUT_TAG:-}"
-          if [ -z "$tag" ]; then
-            tags=$(git tag --list 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
-            tag=$(printf '%s\n' "$tags" | sort -V | tail -n 1)
-          fi
-          if [ -z "$tag" ]; then
-            echo "No stable upstream tags found"
-            echo "BUILD_RELEASE=false" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid release tag: $tag"; exit 1; }
-          build=true
-          if [ "${FORCE:-false}" != "true" ] && gh release view "$tag-armv7" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            build=false
-          fi
-          echo "TAG=$tag" >> "$GITHUB_ENV"
-          echo "BUILD_RELEASE=$build" >> "$GITHUB_ENV"
-          echo "Upstream $tag: build=$build"
 
-      - name: Prepare the upstream release worktree
+          server_tag="${INPUT_TAG:-}"
+          if [ -z "$server_tag" ]; then
+            tags=$(git tag --list 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)
+            server_tag=$(printf '%s\n' "$tags" | sort -V | tail -n 1)
+          fi
+          [ -n "$server_tag" ] || { echo "No stable upstream server tags found"; exit 1; }
+          [[ "$server_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid server tag: $server_tag"; exit 1; }
+
+          native_tag="${INPUT_NATIVE_TAG:-}"
+          if [ -z "$native_tag" ]; then
+            tags=$(git tag --list 'cli-rs-v*' | grep -E '^cli-rs-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || true)
+            native_tag=$(printf '%s\n' "$tags" | sort -V | tail -n 1)
+          fi
+          [ -n "$native_tag" ] || { echo "No upstream cli-rs tags found"; exit 1; }
+          [[ "$native_tag" =~ ^cli-rs-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "Invalid native-client tag: $native_tag"; exit 1; }
+
+          server_commit=$(git rev-parse "$server_tag^{commit}")
+          native_commit=$(git rev-parse "$native_tag^{commit}")
+          native_version="${native_tag#cli-rs-v}"
+          marker="armv7-sources: server=$server_tag@$server_commit native=$native_tag@$native_commit"
+
+          build=true
+          if [ "${FORCE:-false}" != "true" ]; then
+            body=$(gh release view "$server_tag-armv7" -R "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)
+            if grep -Fq "$marker" <<< "$body"; then build=false; fi
+          fi
+
+          {
+            echo "TAG=$server_tag"
+            echo "SERVER_COMMIT=$server_commit"
+            echo "NATIVE_TAG=$native_tag"
+            echo "NATIVE_COMMIT=$native_commit"
+            echo "NATIVE_VERSION=$native_version"
+            echo "BUILD_MARKER=$marker"
+            echo "BUILD_RELEASE=$build"
+          } >> "$GITHUB_ENV"
+          echo "Server $server_tag ($server_commit) + opencode-native $native_version ($native_commit): build=$build"
+
+      - name: Prepare the upstream server and native-client worktrees
         if: env.BUILD_RELEASE == 'true'
-        run: git worktree add --detach "$RUNNER_TEMP/opencode-src" "$TAG"
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/opencode-src" "$TAG"
+          git worktree add --detach "$RUNNER_TEMP/opencode-native-src" "$NATIVE_TAG"
 
       - name: Read pinned versions
         if: env.BUILD_RELEASE == 'true'
@@ -105,8 +131,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "bun=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["packageManager"].split("@")[1])' "$RUNNER_TEMP/opencode-src/package.json")" >> "$GITHUB_OUTPUT"
-          echo "rust=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' "$RUNNER_TEMP/opencode-src/packages/cli-rs/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
-          echo "opentui=$(sed -n 's/^opentui = {.*version = "=\([^"]*\)".*/\1/p' "$RUNNER_TEMP/opencode-src/packages/cli-rs/Cargo.toml")" >> "$GITHUB_OUTPUT"
+          echo "rust=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' "$RUNNER_TEMP/opencode-native-src/packages/cli-rs/rust-toolchain.toml")" >> "$GITHUB_OUTPUT"
+          echo "opentui=$(sed -n 's/^opentui = {.*version = "=\([^"]*\)".*/\1/p' "$RUNNER_TEMP/opencode-native-src/packages/cli-rs/Cargo.toml")" >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
 
       - uses: oven-sh/setup-bun@v2
@@ -161,6 +187,8 @@ jobs:
         if: env.BUILD_RELEASE == 'true'
         env:
           SRC: ${{ runner.temp }}/opencode-src
+          NATIVE_SRC: ${{ runner.temp }}/opencode-native-src
+          NATIVE_VERSION: ${{ env.NATIVE_VERSION }}
           WORK: ${{ runner.temp }}/armv7-work
           QEMU: qemu-arm-static
         run: armv7/build.sh all
@@ -175,8 +203,13 @@ jobs:
           archive="$RUNNER_TEMP/armv7-work/opencode-$TAG-linux-armv7.tar.gz"
           git push origin "refs/tags/$TAG:refs/tags/$TAG"
           gh release delete "$release" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+          notes=$(printf '%s\n\n%s\n%s\n\n%s\n' \
+            "Server source: $TAG ($SERVER_COMMIT)" \
+            "Native client source: $NATIVE_TAG ($NATIVE_COMMIT)" \
+            "<!-- $BUILD_MARKER -->" \
+            "OpenCode server $TAG with opencode-native $NATIVE_VERSION for 32-bit ARM hard-float Linux. The Rust client and native addons target ARMv7-A/VFPv3-D16 without NEON; the bundled official armv7l Node runtime requires NEON (Turris Cortex-A9 is supported). Headless server bundle with native TUI; no browser web UI. Not an official release.")
           gh release create "$release" "$archive" "$archive.sha256" \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$(git rev-parse "$TAG^{commit}")" \
-            --title "OpenCode $TAG for armv7" \
-            --notes "OpenCode $TAG for 32-bit ARM hard-float Linux. The Rust client and addons target ARMv7-A/VFPv3-D16 without NEON; the bundled official armv7l Node runtime also requires NEON (Turris Cortex-A9 is supported). This is a headless server bundle with the native terminal UI; no browser web UI. Not an official release."
+            --target "$SERVER_COMMIT" \
+            --title "OpenCode $TAG + opencode-native $NATIVE_VERSION for armv7" \
+            --notes "$notes"
