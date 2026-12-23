@@ -11,7 +11,7 @@
 #   SRC              upstream OpenCode server checkout at TAG (required)
 #   NATIVE_SRC       upstream opencode-native source checkout at its cli-rs tag (required)
 #   TAG              upstream stable server tag, e.g. v2.6.7 (required)
-#   NATIVE_VERSION   opencode-native version, e.g. 0.1.0-preview.8 (required)
+#   NATIVE_VERSION   opencode-native source version, e.g. 0.1.0-preview.8 (required); the client reports TAG's version
 #   OPENTUI_LIB_DIR  directory with the armv7 libopentui.a and opentui.h for the native client's OpenTUI pin
 #   WORK             scratch and output directory (default: ./armv7-work)
 #   JOBS             parallel jobs (default: nproc)
@@ -89,7 +89,7 @@ print(os.path.dirname(next(p["manifest_path"] for p in pkgs if p["name"] == "ope
     grep -q '^\[patch.crates-io\]' "$cli/Cargo.toml" && die "$cli/Cargo.toml already has a [patch.crates-io] section"
     printf '\n[patch.crates-io]\nopentui-sys = { path = "%s" }\n' "$WORK/opentui-sys" >> "$cli/Cargo.toml"
   fi
-  (cd "$cli" && OPENTUI_LIB_DIR="$OPENTUI_LIB_DIR" OPENCODE_VERSION="$NATIVE_VERSION" \
+  (cd "$cli" && OPENTUI_LIB_DIR="$OPENTUI_LIB_DIR" OPENCODE_VERSION="$VERSION" \
     CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=symbols \
     CARGO_TARGET_DIR="$WORK/target" \
     cargo zigbuild --release --target armv7-unknown-linux-musleabihf --bin opencode-native -j "$JOBS")
@@ -244,7 +244,7 @@ stage_smoke() {
   local got
   log "Check static Rust client"
   got=$("${qemu[@]}" "$OUT/opencode-native" --version)
-  [ "$got" = "opencode-native v$NATIVE_VERSION" ] || die "opencode-native reports '$got', expected opencode-native v$NATIVE_VERSION"
+  [ "$got" = "opencode-native v$VERSION" ] || die "opencode-native reports '$got', expected opencode-native v$VERSION"
   log "Check bundled Node runtime"
   got=$("${qemu[@]}" -L "$OUT/node/glibc" "$OUT/node/bin/node" --version)
   node_version=$(cat "$WORK/node/VERSION")
