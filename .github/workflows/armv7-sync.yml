@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: armv7
           fetch-depth: 0
@@ -148,7 +148,7 @@ jobs:
           rustup toolchain install "$RUST" --profile minimal --target armv7-unknown-linux-musleabihf
           rustup default "$RUST"
 
-      - uses: mlugg/setup-zig@v2
+      - uses: step-security/setup-zig@v2
         if: env.BUILD_RELEASE == 'true'
         with:
           version: "0.17.1"
@@ -158,7 +158,7 @@ jobs:
         with:
           tool: cargo-zigbuild
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
         if: env.BUILD_RELEASE == 'true'
         with:
           platforms: arm
