@@ -1,10 +1,11 @@
-OpenCode server @VERSION@ + opencode-native @NATIVE_VERSION@ for armv7
-======================================================================
+OpenCode @VERSION@ for armv7
+========================
 
 Built from the upstream server v@VERSION@ tag and native-client cli-rs-v@NATIVE_VERSION@ tag by the
 maurerr/opencode fork. Not an official release.
 
-The terminal UI is the Rust client (opencode-native @NATIVE_VERSION@). The server is OpenCode's TypeScript server
+The terminal UI is the Rust client (opencode-native, reporting @VERSION@; source cli-rs-v@NATIVE_VERSION@). The
+server is OpenCode's TypeScript server
 v@VERSION@, bundled for Node and run by the Node @NODE@ in node/. The browser web UI is not included.
 
 Contents
