@@ -4,6 +4,8 @@ name: armv7 nightly
 on:
   repository_dispatch:
     types: [opentui-armv7-ready]
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       tag:
