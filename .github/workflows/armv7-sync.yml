@@ -2,9 +2,8 @@
 name: armv7 nightly
 
 on:
-  workflow_run:
-    workflows: ["armv7 nightly"]
-    types: [completed]
+  repository_dispatch:
+    types: [opentui-armv7-ready]
   workflow_dispatch:
     inputs:
       tag:
@@ -38,7 +37,6 @@ env:
 
 jobs:
   sync-poll-build:
-    if: github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
