@@ -1,0 +1,23 @@
+# Dependabot: keep GitHub Actions pins up to date (weekly PRs).
+# Only armv7-sync.yml is active here; the other workflows are disabled
+# upstream copies. The allow list is limited to actions used only by
+# armv7-sync.yml, so Dependabot PRs never touch the disabled upstream
+# workflow files (which would break the nightly rebase onto upstream).
+# actions/checkout and other shared actions are bumped manually.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+      include: scope
+    allow:
+      - dependency-name: step-security/setup-zig
+      - dependency-name: taiki-e/install-action
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
