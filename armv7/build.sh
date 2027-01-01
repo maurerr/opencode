@@ -230,6 +230,29 @@ open(path, "w").write(source)
 print(f"patched {count} bindgen layout asserts for 32-bit")
 PY
   fi
+  # Zig's arm32 C ABI passes composite (struct) arguments 8-byte aligned: a struct that
+  # would start in an odd register is moved to the stack instead. Rust/Clang pass an
+  # align-4 struct starting in that register, so ghostty_formatter_terminal_new (options
+  # after three pointers) read every field shifted by one word: emit became HTML and the
+  # selection pointer became padding garbage, crashing the daemon on snapshot on hardware.
+  # Marking the by-value option structs align(8) makes Rust pass them the way Zig expects;
+  # sizes and field offsets are unchanged. Verified with a Rust->Zig replica under QEMU.
+  if ! grep -q 'repr(C, align(8))' "$daemon/src/ghostty/ffi.rs"; then
+    python3 - "$daemon/src/ghostty/ffi.rs" <<'PYEOF'
+import sys
+path = sys.argv[1]
+source = open(path).read()
+for name in ("GhosttyFormatterTerminalOptions",
+             "GhosttyTerminalSelectionFormatOptions",
+             "GhosttyTerminalOptions"):
+    # replace only the repr directly above this struct
+    idx = source.index("pub struct " + name)
+    head = source.rindex("#[repr(C)]", 0, idx)
+    source = source[:head] + "#[repr(C, align(8))]" + source[head + len("#[repr(C)]"):]
+open(path, "w").write(source)
+print("patched by-value option structs to align(8) for Zig arm32 ABI")
+PYEOF
+  fi
   # Pre-fetch Ghostty at the daemon's pinned revision (build.rs would fetch it into OUT_DIR itself)
   # so the simdutf PIC condition can be patched: it matches abi == .musl but not .musleabihf, so
   # armv7 hard-float builds simdutf without PIC and the linker rejects its R_ARM_ABS32 relocations.
@@ -378,6 +401,20 @@ stage_smoke() {
   log "Check persistent PTY helper"
   got=$("${qemu[@]}" "$OUT/app/assets/opencode-pty/opencode-pty" help)
   grep -q 'daemon' <<<"$got" || die "opencode-pty help does not mention daemon: $got"
+  # Direct daemon exercise: create a terminal and snapshot it (the Ghostty formatter path).
+  # Real hardware died on the first snapshot while help/creation worked, so cover it here.
+  # The client spawns the daemon via current_exe; under QEMU that needs binfmt for the
+  # re-exec, which the workflow registers. The shell child is the host /bin/sh.
+  log "Check persistent PTY daemon snapshot (play)"
+  local play_dir play_out
+  play_dir=$(mktemp -d)
+  play_out=$(printf 'new /bin/sh\nwait 1000\nrun echo play-smoke-marker\nwait 1000\nscreen\nquit\n' \
+    | timeout 120 "${qemu[@]}" "$OUT/app/assets/opencode-pty/opencode-pty" \
+        play --name smoke --runtime-dir "$play_dir" 2>&1) || {
+    printf '%s\n' "$play_out"; die "opencode-pty play failed"; }
+  printf '%s\n' "$play_out"
+  grep -q 'play-smoke-marker' <<<"$play_out" || die "play snapshot does not show the marker"
+  grep -q 'checkpoint .* bytes' <<<"$play_out" || die "play snapshot has no checkpoint"
   log "Check fast file search libraries load in the bundled Node"
   local ffi_node fff_lib
   ffi_node=$(find "$OUT/app/assets" -name 'ffi-rs.*.node' | head -1)
@@ -416,6 +453,112 @@ stage_smoke() {
     sleep 2
   done
   grep -q 'needle-smoke' <<<"$got" || { cat "$log"; die "file search did not find needle-smoke.txt: $got"; }
+  # Persistent PTY through the API, mirroring the hardware failure: creation returned 200
+  # but the first snapshot returned 503 "opencode-pty closed without response".
+  log "Check persistent PTY terminal snapshot via API"
+  local session_id pty_id code body="$WORK/smoke-pty.json"
+  code=$(curl -sS -m 60 -u opencode:smoke -o "$body" -w '%{http_code}' -X POST \
+    -H 'content-type: application/json' \
+    -d "{\"location\":{\"directory\":\"$project\"}}" "$url/api/session")
+  [ "$code" = 200 ] || { cat "$body" "$log"; die "session create returned HTTP $code"; }
+  session_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["id"])' "$body")
+  code=$(curl -sS -m 60 -u opencode:smoke -o "$body" -w '%{http_code}' -X POST \
+    -H 'content-type: application/json' \
+    -d "{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"printf pty-smoke-ready; sleep 60\"],\"cwd\":\"$project\",\"title\":\"smoke\",\"env\":{}}" \
+    "$url/api/experimental/session/$session_id/terminal")
+  [ "$code" = 200 ] || { cat "$body" "$log"; die "terminal create returned HTTP $code"; }
+  pty_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["id"])' "$body")
+  got=
+  for _ in $(seq 1 15); do
+    code=$(curl -sS -m 60 -u opencode:smoke -o "$body" -w '%{http_code}' \
+      "$url/api/experimental/persistent-pty/$pty_id/snapshot" || echo 000)
+    got=$(cat "$body" 2>/dev/null || true)
+    [ "$code" = 200 ] && grep -q 'pty-smoke-ready' <<<"$got" && break
+    sleep 2
+  done
+  [ "$code" = 200 ] || { cat "$log"; die "terminal snapshot returned HTTP $code: $got"; }
+  grep -q 'pty-smoke-ready' <<<"$got" || { cat "$log"; die "terminal snapshot lacks marker: $got"; }
+  python3 - "$body" <<'PYEOF' || { cat "$log"; die "terminal snapshot checkpoint empty/invalid"; }
+import base64, json, sys
+data = json.load(open(sys.argv[1]))["data"]
+assert "pty-smoke-ready" in data["text"], data["text"]
+assert "<style>" not in data["text"], data["text"][:200]
+checkpoint = base64.b64decode(data["checkpoint"])
+assert len(checkpoint) > 0
+assert b"<style>" not in checkpoint, checkpoint[:200]
+print("snapshot ok: cursor", data["cursor"])
+PYEOF
+  code=$(curl -sS -m 60 -u opencode:smoke -o "$body" -w '%{http_code}' -X DELETE \
+    "$url/api/experimental/persistent-pty/$pty_id" || echo 000)
+  case $code in 200|204) ;; *) cat "$body" "$log"; die "terminal delete returned HTTP $code" ;; esac
+  # Direct daemon protocol test: snapshot + read_rows (the API read endpoint only
+  # serves the most recently controlled terminal, so it cannot cover read_rows here).
+  # Also captures daemon stderr, which the server-spawned daemon discards.
+  log "Check persistent PTY daemon snapshot and read_rows (protocol)"
+  local daemon_dir daemon_log="$WORK/smoke-daemon.log" daemon_pid
+  daemon_dir=$(mktemp -d)
+  "${qemu[@]}" "$OUT/app/assets/opencode-pty/opencode-pty" \
+    daemon --name smoke --runtime-dir "$daemon_dir" > "$daemon_log" 2>&1 &
+  daemon_pid=$!
+  python3 - "$daemon_dir/smoke/service.json" <<'PYEOF' || { cat "$daemon_log"; kill "$daemon_pid" 2>/dev/null || true; die "daemon protocol snapshot/read_rows check failed"; }
+import base64, json, os, socket, struct, sys, time
+reg = None
+for _ in range(100):
+    if os.path.exists(sys.argv[1]):
+        try:
+            reg = json.load(open(sys.argv[1])); break
+        except Exception:
+            pass
+    time.sleep(0.1)
+assert reg, "daemon did not register"
+def send(sock, request):
+    payload = json.dumps({"token": reg["token"], "request": request}).encode()
+    sock.sendall(struct.pack(">I", len(payload)) + payload)
+def recv(sock):
+    hdr = b""
+    while len(hdr) < 4:
+        chunk = sock.recv(4 - len(hdr))
+        assert chunk, "daemon closed without response"
+        hdr += chunk
+    (length,) = struct.unpack(">I", hdr)
+    data = b""
+    while len(data) < length:
+        chunk = sock.recv(length - len(data))
+        assert chunk, "daemon closed mid-frame"
+        data += chunk
+    return json.loads(data)
+def oneshot(request):
+    sock = socket.socket(socket.AF_UNIX); sock.settimeout(30)
+    sock.connect(reg["socket"]); send(sock, request)
+    response = recv(sock); sock.close(); return response
+own = socket.socket(socket.AF_UNIX); own.settimeout(30); own.connect(reg["socket"])
+send(own, {"op": "own", "instance_id": reg["instance_id"], "ticket": None})
+assert recv(own)["type"] == "owned"
+created = oneshot({"op": "create_pty", "program": "/bin/sh",
+                   "args": ["-c", "printf daemon-smoke-ready; sleep 60"],
+                   "cwd": "/tmp", "env": {}, "group_id": "smoke",
+                   "title": "smoke", "cols": 80, "rows": 24})
+tid = created["process"]["id"]
+snap = None
+for _ in range(15):
+    snap = oneshot({"op": "snapshot", "id": tid})
+    if snap.get("type") == "snapshot" and "daemon-smoke-ready" in snap["text"]:
+        break
+    time.sleep(1)
+assert snap and snap["type"] == "snapshot", snap
+assert "daemon-smoke-ready" in snap["text"], snap["text"]
+assert "<style>" not in snap["text"], snap["text"][:200]
+checkpoint = base64.b64decode(snap["checkpoint_base64"])
+assert checkpoint and b"<style>" not in checkpoint, checkpoint[:200]
+rows = oneshot({"op": "read_rows", "id": tid, "rows": 24})
+assert rows["type"] == "rows", rows
+assert any("daemon-smoke-ready" in line for line in rows["lines"]), rows["lines"]
+assert not any("<div" in line for line in rows["lines"]), rows["lines"]
+assert oneshot({"op": "terminate", "id": tid})["type"] == "ok"
+assert oneshot({"op": "shutdown"})["type"] == "ok"
+print("daemon protocol ok: snapshot + read_rows plain text")
+PYEOF
+  wait "$daemon_pid" 2>/dev/null || { cat "$daemon_log"; die "daemon exited nonzero"; }
   log "Check native TUI client against the server"
   HOME="$home" OPENCODE_PASSWORD=smoke "${qemu[@]}" "$OUT/opencode-native" --server "$url" session list > /dev/null
   # The file watcher runs once the server has subscribed; it must still be alive.
