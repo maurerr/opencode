@@ -411,7 +411,7 @@ stage_smoke() {
   mkdir -p "$project" && git -C "$project" init -q && touch "$project/needle-smoke.txt"
   got=
   for _ in $(seq 1 30); do
-    got=$(curl -fsS -m 60 -u opencode:smoke "$url/api/fs/find?directory=$project&query=needle-smoke" || true)
+    got=$(curl -fsS -m 60 -u opencode:smoke "$url/api/fs/find?location%5Bdirectory%5D=$project&query=needle-smoke" || true)
     grep -q 'needle-smoke' <<<"$got" && break
     sleep 2
   done
