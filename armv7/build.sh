@@ -559,6 +559,151 @@ assert oneshot({"op": "shutdown"})["type"] == "ok"
 print("daemon protocol ok: snapshot + read_rows plain text")
 PYEOF
   wait "$daemon_pid" 2>/dev/null || { cat "$daemon_log"; die "daemon exited nonzero"; }
+  # Managed-service persistence across client relaunch (hardware report: second TUI
+  # launch created a new PTY service instead of reusing the terminal). Start the
+  # background service through the native client exactly as launch.sh does, create
+  # a terminal, then run the client again: discovery must reuse the same service
+  # (same registration pid/url) and the terminal must still list + snapshot.
+  log "Check managed service terminal persistence across client relaunch"
+  local svc_home svc_url svc_url2 svc_reg svc_pid svc_pid2
+  svc_home=$(mktemp -d)
+  svc_url=$(HOME="$svc_home" OPENCODE_TS_BIN="$OUT/opencode" timeout 180 "${qemu[@]}" "$OUT/opencode-native" service start) || die "native client service start failed"
+  svc_url=$(printf '%s' "$svc_url" | tail -1)
+  log "managed service at $svc_url"
+  svc_reg=$(find "$svc_home" -name 'service*.json' | head -1)
+  [ -n "$svc_reg" ] || die "no service registration under $svc_home"
+  svc_pid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "$svc_reg")
+  python3 - "$svc_reg" "$project" <<'PYEOF2' || die "managed service terminal create/snapshot failed"
+import base64, json, sys, time, urllib.request
+reg = json.load(open(sys.argv[1])); project = sys.argv[2]
+auth = base64.b64encode(f"opencode:{reg.get('password','')}".encode()).decode()
+def call(method, path, body=None):
+    req = urllib.request.Request(reg["url"] + path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"authorization": f"Basic {auth}", "content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)
+session = call("POST", "/api/session", {"location": {"directory": project}})["data"]["id"]
+term = call("POST", f"/api/experimental/session/{session}/terminal",
+    {"command": "/bin/sh", "args": ["-c", "printf persist-smoke-ready; sleep 300"],
+     "cwd": project, "title": "persist-smoke", "env": {}})["data"]
+open("/tmp/persist-smoke-ids.json", "w").write(json.dumps({"session": session, "pty": term["id"]}))
+for _ in range(30):
+    snap = call("GET", f"/api/experimental/persistent-pty/{term['id']}/snapshot")["data"]
+    if "persist-smoke-ready" in snap["text"]:
+        break
+    time.sleep(2)
+assert "persist-smoke-ready" in snap["text"], snap["text"]
+print(f"managed terminal created session={session} pty={term['id']}")
+PYEOF2
+  # Second client launch: status + start must discover/reuse, not replace.
+  HOME="$svc_home" OPENCODE_TS_BIN="$OUT/opencode" timeout 120 "${qemu[@]}" "$OUT/opencode-native" service status
+  svc_url2=$(HOME="$svc_home" OPENCODE_TS_BIN="$OUT/opencode" timeout 180 "${qemu[@]}" "$OUT/opencode-native" service start) || die "second native client service start failed"
+  svc_url2=$(printf '%s' "$svc_url2" | tail -1)
+  svc_pid2=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "$svc_reg")
+  log "second launch service $svc_url2 pid $svc_pid2 (first $svc_url pid $svc_pid)"
+  [ "$svc_url2" = "$svc_url" ] && [ "$svc_pid2" = "$svc_pid" ] || die "second client launch replaced the managed service"
+  python3 - "$svc_reg" <<'PYEOF2' || die "terminal did not survive client relaunch"
+import base64, json, sys, urllib.request
+reg = json.load(open(sys.argv[1]))
+ids = json.load(open("/tmp/persist-smoke-ids.json"))
+auth = base64.b64encode(f"opencode:{reg.get('password','')}".encode()).decode()
+def call(method, path):
+    req = urllib.request.Request(reg["url"] + path, method=method,
+        headers={"authorization": f"Basic {auth}"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)
+terms = call("GET", f"/api/experimental/session/{ids['session']}/terminal")["data"]
+assert any(t["id"] == ids["pty"] for t in terms), terms
+snap = call("GET", f"/api/experimental/persistent-pty/{ids['pty']}/snapshot")["data"]
+assert "persist-smoke-ready" in snap["text"], snap["text"]
+print("terminal survived client relaunch: list + snapshot ok")
+PYEOF2
+  # Document service restart behavior (upstream stop is Pty::Clear): print, do not assert.
+  HOME="$svc_home" OPENCODE_TS_BIN="$OUT/opencode" timeout 180 "${qemu[@]}" "$OUT/opencode-native" service restart || true
+  svc_reg=$(find "$svc_home" -name 'service*.json' | head -1)
+  python3 - "$svc_reg" <<'PYEOF2' || true
+import base64, json, sys, urllib.request
+reg = json.load(open(sys.argv[1]))
+ids = json.load(open("/tmp/persist-smoke-ids.json"))
+auth = base64.b64encode(f"opencode:{reg.get('password','')}".encode()).decode()
+req = urllib.request.Request(reg["url"] + f"/api/experimental/session/{ids['session']}/terminal",
+    headers={"authorization": f"Basic {auth}"})
+try:
+    terms = json.load(urllib.request.urlopen(req, timeout=60))["data"]
+    print(f"after service restart: terminals={len(terms)} same_pty={any(t['id']==ids['pty'] for t in terms)}")
+except Exception as e:
+    print(f"after service restart: list failed: {e}")
+PYEOF2
+  HOME="$svc_home" OPENCODE_TS_BIN="$OUT/opencode" timeout 120 "${qemu[@]}" "$OUT/opencode-native" service stop || true
+
+  # Handoff adoption: server A prepares a PTY handoff, exits, server B starts
+  # with OPENCODE_PTY_HANDOFF and must adopt the same daemon/terminal. This is
+  # the version-replace / in-app restart path (service stop/restart do NOT hand
+  # off upstream and intentionally drop terminals).
+  log "Check PTY handoff adoption across server restart"
+  local ho_home ho_port=47322 ho_log="$WORK/smoke-handoff.log" ho_pid ho_url="http://127.0.0.1:47322" ho_json
+  ho_home=$(mktemp -d)
+  HOME="$ho_home" OPENCODE_PASSWORD=smoke "${node[@]}" serve --hostname 127.0.0.1 --port "$ho_port" > "$ho_log" 2>&1 &
+  ho_pid=$!
+  for _ in $(seq 1 60); do
+    grep -q 'listening' "$ho_log" 2>/dev/null && break
+    kill -0 "$ho_pid" 2>/dev/null || break
+    sleep 2
+  done
+  grep -q 'listening' "$ho_log" || { cat "$ho_log"; die "handoff server A did not start"; }
+  ho_json=$(python3 - "$ho_url" "$project" <<'PYEOF2'
+import base64, json, sys, time, urllib.request
+url, project = sys.argv[1], sys.argv[2]
+auth = base64.b64encode(b"opencode:smoke").decode()
+def call(method, path, body=None):
+    req = urllib.request.Request(url + path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"authorization": f"Basic {auth}", "content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)
+session = call("POST", "/api/session", {"location": {"directory": project}})["data"]["id"]
+term = call("POST", f"/api/experimental/session/{session}/terminal",
+    {"command": "/bin/sh", "args": ["-c", "printf handoff-smoke-ready; sleep 300"],
+     "cwd": project, "title": "handoff-smoke", "env": {}})["data"]
+for _ in range(30):
+    snap = call("GET", f"/api/experimental/persistent-pty/{term['id']}/snapshot")["data"]
+    if "handoff-smoke-ready" in snap["text"]:
+        break
+    time.sleep(2)
+assert "handoff-smoke-ready" in snap["text"], snap["text"]
+resp = call("POST", "/api/experimental/persistent-pty/handoff", {})
+handoff = resp.get("data", resp)["handoff"]
+assert handoff, "no handoff prepared"
+print(json.dumps({"session": session, "pty": term["id"], "handoff": handoff}))
+PYEOF2
+  ) || { cat "$ho_log"; kill "$ho_pid" 2>/dev/null || true; die "handoff preparation failed"; }
+  kill "$ho_pid" 2>/dev/null || true
+  wait "$ho_pid" 2>/dev/null || true
+  sleep 2
+  HOME="$ho_home" OPENCODE_PASSWORD=smoke OPENCODE_PTY_HANDOFF=$(printf '%s' "$ho_json" | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["handoff"]))') \
+    "${node[@]}" serve --hostname 127.0.0.1 --port "$ho_port" >> "$ho_log" 2>&1 &
+  ho_pid=$!
+  for _ in $(seq 1 60); do curl -fsS -m 5 -u opencode:smoke "$ho_url/api/info" > /dev/null 2>&1 && break; sleep 2; done
+  printf '%s' "$ho_json" > /tmp/handoff-smoke-ids.json
+  python3 - "$ho_url" <<'PYEOF2' || { cat "$ho_log"; kill "$ho_pid" 2>/dev/null || true; die "handoff adoption failed"; }
+import base64, json, sys, urllib.request
+url = sys.argv[1]
+ids = json.load(open("/tmp/handoff-smoke-ids.json"))
+auth = base64.b64encode(b"opencode:smoke").decode()
+def call(path):
+    req = urllib.request.Request(url + path, headers={"authorization": f"Basic {auth}"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)
+terms = call(f"/api/experimental/session/{ids['session']}/terminal")["data"]
+assert any(t["id"] == ids["pty"] for t in terms), terms
+snap = call(f"/api/experimental/persistent-pty/{ids['pty']}/snapshot")["data"]
+assert "handoff-smoke-ready" in snap["text"], snap["text"]
+print("handoff adoption ok: same terminal + snapshot after server restart")
+PYEOF2
+  kill "$ho_pid" 2>/dev/null || true
+  wait "$ho_pid" 2>/dev/null || true
+
   log "Check native TUI client against the server"
   HOME="$home" OPENCODE_PASSWORD=smoke "${qemu[@]}" "$OUT/opencode-native" --server "$url" session list > /dev/null
   # The file watcher runs once the server has subscribed; it must still be alive.
