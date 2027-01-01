@@ -11,8 +11,8 @@ Contents
 --------
 - opencode-native: the TUI client, static (musl)
 - node/: Node @NODE@ for 32-bit ARM, with its glibc loader and libraries in node/glibc/lib
-- app/: the OpenCode server bundle and its assets; the node-pty, @parcel/watcher and ripgrep binaries in it are ARM
-  builds (their directories keep the x64 names the bundle expects)
+- app/: the OpenCode server bundle and its assets; the node-pty, @parcel/watcher, ripgrep, persistent PTY helper (opencode-pty) and fast file
+  search (libfff_c + ffi-rs) binaries in it are ARM builds (their directories keep the x64 names the bundle expects)
 - opencode: the OpenCode CLI/server on the bundled Node
 - opencode.version: version of the bundled TypeScript server, used by native-client service management/upgrades
 - opencode-serve: the server only
@@ -38,7 +38,3 @@ After an upgrade, stop the old background server first, or the client keeps usin
 
   ./opencode service stop
 
-Limits
-------
-- Node 22 instead of the Node 26 upstream builds against.
-- The persistent PTY helper and fast file search have no armv7 builds and are unavailable.

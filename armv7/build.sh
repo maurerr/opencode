@@ -5,7 +5,7 @@
 # and native addons target ARMv7-A/VFPv3-D16 without NEON. The Node 26 armv7 runtime also uses NEON, so the
 # supported device baseline is ARMv7 hard-float + NEON (including the Turris Omnia Cortex-A9).
 #
-# Usage: build.sh <stage>...   stages: node-bundle client addons node ripgrep assemble smoke, or all
+# Usage: build.sh <stage>...   stages: node-bundle client addons node ripgrep pty fff assemble smoke, or all
 #
 # Environment:
 #   SRC              upstream OpenCode server checkout at TAG (required)
@@ -59,6 +59,13 @@ check_baseline() {
   attrs=$(readelf -A "$1")
   printf '%s: %s\n' "$(basename "$1")" "$(grep -E 'Tag_FP_arch|Tag_Advanced_SIMD' <<<"$attrs" | xargs)"
   if grep -q 'VFPv4' <<<"$attrs"; then die "$1 needs VFPv4"; fi
+}
+
+# Fails unless the file is a 32-bit ARM ELF within the baseline above; guards the asset swaps in assemble
+# against silently shipping the bundle's x64 binaries.
+check_arm() {
+  readelf -h "$1" | grep -q 'Machine:.*ARM' || die "$1 is not an ARM ELF"
+  check_baseline "$1"
 }
 
 stage_node_bundle() {
@@ -181,6 +188,74 @@ stage_ripgrep() {
   cd - >/dev/null
 }
 
+stage_pty() {
+  log "Persistent PTY helper (armv7 musl, static)"
+  local daemon="$SRC/packages/process-daemon" zig_version=0.16.0 zig_dir
+  # build.rs maps Rust targets to Zig targets for libghostty-vt and panics on ones it does not know;
+  # upstream releases only x64/arm64, so teach the checkout armv7 (idempotent).
+  if ! grep -q 'armv7-unknown-linux-musleabihf' "$daemon/build.rs"; then
+    python3 - "$daemon/build.rs" <<'PY'
+import sys
+path = sys.argv[1]
+source = open(path).read()
+old = '"aarch64-unknown-linux-musl" => "aarch64-linux-musl",'
+assert old in source, "build.rs target match changed shape"
+source = source.replace(old, old + '\n            "armv7-unknown-linux-musleabihf" => "arm-linux-musleabihf",'
+                                     '\n            "armv7-unknown-linux-gnueabihf" => "arm-linux-gnueabihf",')
+open(path, "w").write(source)
+PY
+  fi
+  # The pinned Ghostty revision builds with Zig 0.16; the workflow's Zig (for the client) is newer.
+  zig_dir="$WORK/zig-$zig_version"
+  if [ ! -x "$zig_dir/zig" ]; then
+    [ "$(uname -m)" = x86_64 ] || die "stage pty downloads an x86_64 Zig; set up Zig $zig_version manually on $(uname -m)"
+    rm -rf "$WORK/zig-dl" && mkdir -p "$WORK/zig-dl"
+    (cd "$WORK/zig-dl" \
+      && curl -fsSLO "https://ziglang.org/download/$zig_version/zig-x86_64-linux-$zig_version.tar.xz" \
+      && tar xf "zig-x86_64-linux-$zig_version.tar.xz" \
+      && mv "zig-x86_64-linux-$zig_version" "$zig_dir")
+  fi
+  # The daemon pins its own Rust toolchain; make sure it has the armv7 std.
+  (cd "$daemon" && rustup target add armv7-unknown-linux-musleabihf)
+  (cd "$daemon" && PATH="$zig_dir:$PATH" OPENCODE_ZIG_CPU=cortex_a9 \
+    CARGO_TARGET_DIR="$WORK/target" \
+    cargo zigbuild --locked --release --target armv7-unknown-linux-musleabihf -j "$JOBS")
+  cp "$WORK/target/armv7-unknown-linux-musleabihf/release/opencode-pty" "$WORK/opencode-pty"
+  chmod +x "$WORK/opencode-pty"
+  check_arm "$WORK/opencode-pty"
+}
+
+stage_fff() {
+  log "Fast file search (fff armv7 glibc + ffi-rs arm)"
+  local fff_version ffi_version toolchain
+  fff_version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["devDependencies"]["@ff-labs/fff-bin-linux-x64-gnu"])' \
+    "$SRC/packages/cli/package.json")
+  ffi_version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["devDependencies"]["@yuuang/ffi-rs-linux-x64-gnu"])' \
+    "$SRC/packages/cli/package.json")
+  log "fff v$fff_version, ffi-rs $ffi_version (versions pinned by packages/cli)"
+  # libfff_c.so loads into the bundled glibc Node, so it must be gnueabihf, not musl. The default
+  # (ripgrep) feature is the pure-Rust walker; upstream's zlob feature would need a Zig glob library.
+  rm -rf "$WORK/fff-src"
+  git clone --depth 1 --branch "v$fff_version" https://github.com/dmtrKovalenko/fff.git "$WORK/fff-src"
+  # fff's rust-toolchain.toml asks for stable+extras; build with the workflow's default toolchain instead.
+  toolchain=$(rustup default 2>/dev/null | awk '{print $1}')
+  [ -n "$toolchain" ] && export RUSTUP_TOOLCHAIN="$toolchain"
+  (cd "$WORK/fff-src" && rustup target add armv7-unknown-linux-gnueabihf)
+  (cd "$WORK/fff-src" && CARGO_TARGET_DIR="$WORK/target" \
+    cargo zigbuild --locked --profile ci -p fff-c --target armv7-unknown-linux-gnueabihf.2.28 -j "$JOBS")
+  unset RUSTUP_TOOLCHAIN
+  cp "$WORK/target/armv7-unknown-linux-gnueabihf/ci/libfff_c.so" "$WORK/libfff_c.so"
+  check_arm "$WORK/libfff_c.so"
+  # ffi-rs already publishes an armv7 hard-float build (VFPv3-D16, GLIBC <= 2.28); take it as-is.
+  command -v npm >/dev/null || die "stage fff needs npm on the host to fetch @yuuang/ffi-rs-linux-arm-gnueabihf"
+  rm -rf "$WORK/ffi-dl" && mkdir -p "$WORK/ffi-dl"
+  (cd "$WORK/ffi-dl" \
+    && npm pack --silent "@yuuang/ffi-rs-linux-arm-gnueabihf@$ffi_version" >/dev/null \
+    && tar xzf yuuang-ffi-rs-linux-arm-gnueabihf-*.tgz)
+  cp "$WORK/ffi-dl/package/ffi-rs.linux-arm-gnueabihf.node" "$WORK/ffi-rs.node"
+  check_arm "$WORK/ffi-rs.node"
+}
+
 # The asset path the bundle's prelude sets an environment variable to; the bundle names the x64 package directories,
 # so the ARM builds go in under those names.
 asset_key() {
@@ -203,16 +278,28 @@ stage_assemble() {
   cp "$bundle" "$OUT/app/opencode.mjs"
   cp -a "$dist/assets" "$OUT/app/assets"
 
-  local pty watcher rg
+  local pty watcher rg fff ffi
   pty=$(asset_key "$bundle" OPENCODE_NODE_PTY_PATH)       # <package>/lib/index.js
   watcher=$(asset_key "$bundle" OPENCODE_PARCEL_WATCHER_PATH)
   rg=$(asset_key "$bundle" OPENCODE_RIPGREP_PATH)
+  fff=$(asset_key "$bundle" FFF_BINARY_PATH)
+  ffi=$(asset_key "$bundle" OPENCODE_FFF_FFI_PATH)
   pty=${pty%/lib/index.js}
   rm -rf "$OUT/app/assets/$pty"
   cp -a "$WORK/arm/node-pty" "$OUT/app/assets/$pty"
-  mkdir -p "$(dirname "$OUT/app/assets/$watcher")" "$(dirname "$OUT/app/assets/$rg")"
+  mkdir -p "$(dirname "$OUT/app/assets/$watcher")" "$(dirname "$OUT/app/assets/$rg")" \
+    "$(dirname "$OUT/app/assets/$fff")" "$(dirname "$OUT/app/assets/$ffi")" \
+    "$OUT/app/assets/opencode-pty"
   cp "$WORK/arm/watcher.node" "$OUT/app/assets/$watcher"
   cp "$WORK/rg" "$OUT/app/assets/$rg"
+  cp "$WORK/libfff_c.so" "$OUT/app/assets/$fff"
+  cp "$WORK/ffi-rs.node" "$OUT/app/assets/$ffi"
+  # The prelude sets OPENCODE_PTY_BIN to this fixed asset path when the user has not set it.
+  cp "$WORK/opencode-pty" "$OUT/app/assets/opencode-pty/opencode-pty"
+  chmod +x "$OUT/app/assets/opencode-pty/opencode-pty"
+  check_arm "$OUT/app/assets/$fff"
+  check_arm "$OUT/app/assets/$ffi"
+  check_arm "$OUT/app/assets/opencode-pty/opencode-pty"
 
   cp "$WORK/node/bin/node" "$OUT/node/bin/node"
   cp "$WORK/node/LICENSE" "$OUT/node/LICENSE"
@@ -249,6 +336,19 @@ stage_smoke() {
   got=$("${qemu[@]}" -L "$OUT/node/glibc" "$OUT/node/bin/node" --version)
   node_version=$(cat "$WORK/node/VERSION")
   [ "$got" = "$node_version" ] || die "bundled Node reports '$got', expected '$node_version'"
+  log "Check persistent PTY helper"
+  got=$("${qemu[@]}" "$OUT/app/assets/opencode-pty/opencode-pty" help)
+  grep -q 'daemon' <<<"$got" || die "opencode-pty help does not mention daemon: $got"
+  log "Check fast file search libraries load in the bundled Node"
+  local ffi_node fff_lib
+  ffi_node=$(find "$OUT/app/assets" -name 'ffi-rs.*.node' | head -1)
+  fff_lib=$(find "$OUT/app/assets" -name 'libfff_c.so' | head -1)
+  [ -n "$ffi_node" ] && [ -n "$fff_lib" ] || die "fff assets missing from the bundle"
+  got=$("${qemu[@]}" -L "$OUT/node/glibc" "$OUT/node/bin/node" -e '
+    const ffi = require(process.argv[1])
+    ffi.open({ library: "fff_c", path: process.argv[2] })
+    console.log("fff loaded")' "$ffi_node" "$fff_lib")
+  [ "$got" = "fff loaded" ] || die "fff load check reports '$got'"
 
   local home port=47321 log="$WORK/smoke-server.log" pid url
   home=$(mktemp -d)
@@ -267,6 +367,16 @@ stage_smoke() {
   got=$(curl -fsS -m 60 -u opencode:smoke "$url/api/info" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
   [ "$got" = "$VERSION" ] || die "/api/info reports '$got'"
   curl -fsS -m 60 -u opencode:smoke "$url/api/location?directory=$home" > /dev/null
+  log "Check file search in a git project (fff backend)"
+  local project="$home/project"
+  mkdir -p "$project" && git -C "$project" init -q && touch "$project/needle-smoke.txt"
+  got=
+  for _ in $(seq 1 30); do
+    got=$(curl -fsS -m 60 -u opencode:smoke "$url/api/fs/find?directory=$project&query=needle-smoke" || true)
+    grep -q 'needle-smoke' <<<"$got" && break
+    sleep 2
+  done
+  grep -q 'needle-smoke' <<<"$got" || { cat "$log"; die "file search did not find needle-smoke.txt: $got"; }
   log "Check native TUI client against the server"
   HOME="$home" OPENCODE_PASSWORD=smoke "${qemu[@]}" "$OUT/opencode-native" --server "$url" session list > /dev/null
   # The file watcher runs once the server has subscribed; it must still be alive.
@@ -278,12 +388,14 @@ stage_smoke() {
 [ $# -gt 0 ] || set -- all
 for stage in "$@"; do
   case $stage in
-    all) for s in node-bundle client addons node ripgrep assemble smoke; do "$0" "$s"; done ;;
+    all) for s in node-bundle client addons node ripgrep pty fff assemble smoke; do "$0" "$s"; done ;;
     node-bundle) stage_node_bundle ;;
     client) stage_client ;;
     addons) stage_addons ;;
     node) stage_node ;;
     ripgrep) stage_ripgrep ;;
+    pty) stage_pty ;;
+    fff) stage_fff ;;
     assemble) stage_assemble ;;
     smoke) stage_smoke ;;
     *) die "unknown stage: $stage" ;;

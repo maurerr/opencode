@@ -147,7 +147,7 @@ jobs:
         env:
           RUST: ${{ steps.versions.outputs.rust }}
         run: |
-          rustup toolchain install "$RUST" --profile minimal --target armv7-unknown-linux-musleabihf
+          rustup toolchain install "$RUST" --profile minimal --target armv7-unknown-linux-musleabihf --target armv7-unknown-linux-gnueabihf
           rustup default "$RUST"
 
       - uses: step-security/setup-zig@v2
