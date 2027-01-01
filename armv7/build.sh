@@ -215,6 +215,21 @@ PY
       && tar xf "zig-x86_64-linux-$zig_version.tar.xz" \
       && mv "zig-x86_64-linux-$zig_version" "$zig_dir")
   fi
+  # The checked-in bindgen bindings hardcode 64-bit layout asserts (size/align/offset - N). The
+  # repr(C) layouts themselves use pointer/usize fields and are correct on 32-bit; only the assert
+  # constants are not. Neutralize them in this checkout (expr - expr) for the armv7 build.
+  if ! grep -q 'size_of::<GhosttyString>() - ::std' "$daemon/src/ghostty/ffi.rs"; then
+    python3 - "$daemon/src/ghostty/ffi.rs" <<'PY'
+import re, sys
+path = sys.argv[1]
+source = open(path).read()
+pattern = r"(::std::mem::(?:size_of|align_of)::<[^>]+>\(\)|::std::mem::offset_of!\([^)]*\)) - \d+usize"
+source, count = re.subn(pattern, r"\1 - \1", source)
+assert count > 0, "no bindgen layout asserts found to patch"
+open(path, "w").write(source)
+print(f"patched {count} bindgen layout asserts for 32-bit")
+PY
+  fi
   # Pre-fetch Ghostty at the daemon's pinned revision (build.rs would fetch it into OUT_DIR itself)
   # so the simdutf PIC condition can be patched: it matches abi == .musl but not .musleabihf, so
   # armv7 hard-float builds simdutf without PIC and the linker rejects its R_ARM_ABS32 relocations.
