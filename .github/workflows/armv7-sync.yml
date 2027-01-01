@@ -30,7 +30,7 @@ concurrency:
 env:
   UPSTREAM: anomalyco/opencode
   UPSTREAM_BRANCH: dev
-  PATCH_BRANCH: armv7
+  PATCH_BRANCH: ${{ github.ref_name }}
   OPENTUI_REPO: ${{ github.repository_owner }}/opentui
   INPUT_TAG: ${{ inputs.tag }}
   INPUT_NATIVE_TAG: ${{ inputs.native_tag }}
@@ -44,7 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: armv7
+          ref: ${{ github.ref_name }}
           fetch-depth: 0
           token: ${{ secrets.SYNC_TOKEN }}
 
@@ -194,8 +194,17 @@ jobs:
           QEMU: qemu-arm-static
         run: armv7/build.sh all
 
+      - name: Upload test bundle (non-armv7 branch)
+        if: env.BUILD_RELEASE == 'true' && github.ref_name != 'armv7'
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-armv7-test-bundle
+          path: |
+            ${{ runner.temp }}/armv7-work/opencode-*-linux-armv7.tar.gz
+            ${{ runner.temp }}/armv7-work/opencode-*-linux-armv7.tar.gz.sha256
+
       - name: Publish ARMv7 release
-        if: env.BUILD_RELEASE == 'true'
+        if: env.BUILD_RELEASE == 'true' && github.ref_name == 'armv7'
         env:
           GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
         run: |
