@@ -215,10 +215,34 @@ PY
       && tar xf "zig-x86_64-linux-$zig_version.tar.xz" \
       && mv "zig-x86_64-linux-$zig_version" "$zig_dir")
   fi
+  # Pre-fetch Ghostty at the daemon's pinned revision (build.rs would fetch it into OUT_DIR itself)
+  # so the simdutf PIC condition can be patched: it matches abi == .musl but not .musleabihf, so
+  # armv7 hard-float builds simdutf without PIC and the linker rejects its R_ARM_ABS32 relocations.
+  # build.rs only forbids changes under include/ghostty, so pkg/ patches keep the ABI pin intact.
+  local ghostty_rev ghostty_dir
+  ghostty_rev=$(cat "$daemon/ghostty-revision")
+  ghostty_dir="$WORK/ghostty-$ghostty_rev"
+  if [ ! -d "$ghostty_dir/.git" ]; then
+    rm -rf "$ghostty_dir" && mkdir -p "$ghostty_dir"
+    git -C "$ghostty_dir" init -q
+    git -C "$ghostty_dir" fetch -q --depth=1 https://github.com/ghostty-org/ghostty.git "$ghostty_rev"
+    git -C "$ghostty_dir" -c core.longpaths=true checkout -q --detach FETCH_HEAD
+  fi
+  if ! grep -q 'musleabihf' "$ghostty_dir/pkg/simdutf/build.zig"; then
+    python3 - "$ghostty_dir/pkg/simdutf/build.zig" <<'PY'
+import sys
+path = sys.argv[1]
+source = open(path).read()
+old = "target.result.abi == .musl or"
+assert old in source, "simdutf PIC condition changed shape"
+source = source.replace(old, old + "\n        target.result.abi == .musleabihf or")
+open(path, "w").write(source)
+PY
+  fi
   # The daemon pins its own Rust toolchain; make sure it has the armv7 std.
   (cd "$daemon" && rustup target add armv7-unknown-linux-musleabihf)
   (cd "$daemon" && PATH="$zig_dir:$PATH" OPENCODE_ZIG_CPU=cortex_a9 \
-    CARGO_TARGET_DIR="$WORK/target" \
+    GHOSTTY_SOURCE_DIR="$ghostty_dir" CARGO_TARGET_DIR="$WORK/target" \
     cargo zigbuild --locked --release --target armv7-unknown-linux-musleabihf -j "$JOBS")
   cp "$WORK/target/armv7-unknown-linux-musleabihf/release/opencode-pty" "$WORK/opencode-pty"
   chmod +x "$WORK/opencode-pty"
